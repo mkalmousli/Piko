@@ -7,12 +7,17 @@ public final class ContactInfo {
     public final String name;
     public final String nameLower;
     public final String phoneNumber;
+    /** {@link #phoneNumber} without spaces, dashes and brackets. */
+    final String phoneDigits;
+    final int[] wordStarts;
 
     public ContactInfo(long contactId, String name, String phoneNumber) {
         this.contactId = contactId;
         this.name = name == null ? "" : name;
-        this.nameLower = this.name.toLowerCase();
+        this.nameLower = SearchEngine.fold(this.name);
+        this.wordStarts = SearchEngine.wordStarts(nameLower);
         this.phoneNumber = phoneNumber == null ? "" : phoneNumber;
+        this.phoneDigits = SearchEngine.digits(this.phoneNumber);
     }
 
     @Override
@@ -24,6 +29,6 @@ public final class ContactInfo {
 
     @Override
     public int hashCode() {
-        return Long.hashCode(contactId);
+        return (int) (contactId ^ (contactId >>> 32));
     }
 }

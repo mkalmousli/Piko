@@ -3,22 +3,10 @@
     <string name="app_name">Piko</string>
     <string name="search_hint">Search apps…</string>
     <string name="no_results">No apps found</string>
-    <string name="page_search">Search</string>
     <string name="page_home">Home</string>
 
     <string name="settings_title">Piko Settings</string>
-    <string name="settings_layout">Layout</string>
-    <string name="settings_columns">Grid columns</string>
-    <string name="settings_rows">Grid rows</string>
-    <string name="settings_pages">Home pages</string>
-    <string name="settings_default_page">Open on launch</string>
-    <string name="settings_behaviour">Behaviour</string>
-    <string name="settings_direct_call">Call directly (skip dialer)</string>
-    <string name="settings_shortcuts">Quick contacts</string>
-    <string name="settings_add_shortcut">Add contact shortcut</string>
-    <string name="settings_no_shortcuts">No quick contacts yet. Tap + to add one.</string>
     <string name="settings_reset_layout">Reset home layout</string>
-    <string name="settings_about">About Piko</string>
 
     <string name="action_call">Call</string>
     <string name="action_message">Message</string>
@@ -34,13 +22,9 @@
     <string name="widget_add_failed">Couldn\'t add that widget</string>
 
     <string name="menu_add_widget">Add widget</string>
-    <string name="menu_more">More</string>
-    <string name="menu_manage_apps">Manage apps</string>
     <string name="menu_add_app">Add app</string>
-    <string name="menu_remove">Remove</string>
     <string name="menu_settings">Piko settings</string>
 
-    <string name="permission_contacts_denied">Contacts permission is needed to add a quick contact</string>
     <string name="permission_call_denied">Call permission denied, opening dialer instead</string>
     <string name="whatsapp_not_installed">WhatsApp is not installed</string>
 
@@ -60,15 +44,10 @@
     <string name="action_save">Save</string>
     <string name="action_reset">Reset</string>
 
-    <string name="settings_search_engines">Web search engines</string>
-    <string name="settings_search_engines_hint">Enable and reorder — shown left-to-right on the search-the-web row.</string>
     <string name="uninstall_failed">Couldn\'t open the uninstall screen for this app</string>
-    <string name="settings_search">Search</string>
-    <string name="settings_search_open">Search settings ›</string>
     <string name="drop_to_remove">Drop here to remove</string>
     <string name="place_hint">Tap where the widget should go</string>
     <string name="resize_hint">Drag the corner handle to resize, tap outside to finish</string>
-    <string name="search_engine_for">Search %1$s</string>
     <string name="act_call">Call %1$s</string>
     <string name="act_sms">Message %1$s</string>
     <string name="act_wa_message">WhatsApp %1$s</string>
@@ -76,19 +55,16 @@
     <string name="act_open_contact">Open %1$s</string>
     <string name="act_copy_number">Copy number of %1$s</string>
     <string name="hide_name_on_home">Hide name on home screen</string>
+    <string name="no_handler">No app can open this</string>
     <string name="act_remove">Remove</string>
     <string name="act_uninstall">Uninstall</string>
     <string name="act_info">Info</string>
     <string name="act_edit">Edit</string>
     <string name="act_resize">Resize</string>
     <string name="act_name">Name</string>
-    <string name="ov_add_page">Page</string>
     <string name="ov_delete_page">Delete</string>
-    <string name="ov_move_left">Left</string>
-    <string name="ov_move_right">Right</string>
     <string name="ov_tidy">Tidy</string>
     <string name="ov_add_item">Add widget</string>
-    <string name="ov_done">Done</string>
     <string name="menu_hide_name">Hide name</string>
     <string name="menu_show_name">Show name</string>
     <string name="ov_set_default">Default</string>

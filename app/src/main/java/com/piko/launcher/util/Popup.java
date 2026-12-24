@@ -45,6 +45,8 @@ public final class Popup {
     private final List<Item> items = new ArrayList<>();
     private final Items menu = new Items();
     private Listener listener;
+    /** The menu shown last; weak, so it never keeps a closed activity alive. */
+    private static java.lang.ref.WeakReference<PopupMenu> last;
 
     public Popup(Context context, View anchor) {
         this.context = context;
@@ -59,7 +61,16 @@ public final class Popup {
         listener = l;
     }
 
+    /** Closes the open menu, if any (Android 3.0+; the older list dialog closes on its own). */
+    public static void dismissLast() {
+        PopupMenu popup = last == null ? null : last.get();
+        last = null;
+        if (popup != null && android.os.Build.VERSION.SDK_INT >= 14) popup.dismiss();
+    }
+
     public void show() {
+        // A tap can still arrive while the activity is closing; a window can no longer be added then.
+        if (context instanceof android.app.Activity && ((android.app.Activity) context).isFinishing()) return;
         Collections.sort(items, (a, b) -> a.order - b.order);
         if (android.os.Build.VERSION.SDK_INT >= 11) {
             PopupMenu popup = new PopupMenu(context, anchor);
@@ -70,6 +81,7 @@ public final class Popup {
                 return false;
             });
             popup.show();
+            last = new java.lang.ref.WeakReference<>(popup);
             return;
         }
         CharSequence[] titles = new CharSequence[items.size()];

@@ -16,6 +16,9 @@ public final class AppInfo {
     public final String tags;
     public final String labelLower;
     public final String customIconPath;
+    private final String key;
+    /** Where each word of {@link #labelLower} begins, for {@link SearchEngine}. */
+    final int[] wordStarts;
 
     public AppInfo(String packageName, String activityName, String label) {
         this(packageName, activityName, label, "", null);
@@ -26,23 +29,25 @@ public final class AppInfo {
         this.activityName = activityName;
         this.label = label == null ? "" : label;
         this.tags = tags == null ? "" : tags;
-        this.labelLower = (this.label + " " + this.tags).toLowerCase().trim();
+        this.labelLower = SearchEngine.fold(this.label + " " + this.tags).trim();
+        this.wordStarts = SearchEngine.wordStarts(labelLower);
         this.customIconPath = customIconPath;
+        this.key = packageName + "/" + activityName;
     }
 
     public String key() {
-        return packageName + "/" + activityName;
+        return key;
     }
 
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
         if (!(o instanceof AppInfo)) return false;
-        return key().equals(((AppInfo) o).key());
+        return key.equals(((AppInfo) o).key);
     }
 
     @Override
     public int hashCode() {
-        return key().hashCode();
+        return key.hashCode();
     }
 }

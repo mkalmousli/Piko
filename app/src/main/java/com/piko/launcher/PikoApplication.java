@@ -11,5 +11,6 @@ public final class PikoApplication extends Application {
     public void onCreate() {
         super.onCreate();
         AppIndexer.get(this).loadAsync();
+        com.piko.launcher.core.Background.preload(this);
     }
 }

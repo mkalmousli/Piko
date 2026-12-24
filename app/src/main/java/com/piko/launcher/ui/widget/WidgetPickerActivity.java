@@ -7,7 +7,6 @@ import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
-import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -23,7 +22,6 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Executors;
 
 /**
  * Custom "add widget" picker: searchable, grouped by app (expandable), each
@@ -42,6 +40,8 @@ public final class WidgetPickerActivity extends Activity {
     private ExpandableListView list;
     private WidgetPickerAdapter adapter;
     private TextView emptyText;
+    private EditText searchInput;
+    private boolean loaded, destroyed, wasSearching;
     private List<WidgetProviderGroup> allGroups = new ArrayList<>();
 
     @Override
@@ -50,7 +50,7 @@ public final class WidgetPickerActivity extends Activity {
         setContentView(R.layout.activity_widget_picker);
         com.piko.launcher.ui.settings.SettingsUi.installAppBar(this, getString(R.string.menu_add_widget));
 
-        EditText searchInput = findViewById(R.id.widget_search_input);
+        searchInput = findViewById(R.id.widget_search_input);
         list = findViewById(R.id.widget_list);
         emptyText = findViewById(R.id.widget_empty_text);
 
@@ -101,11 +101,20 @@ public final class WidgetPickerActivity extends Activity {
     }
 
     private void loadGroupsAsync() {
-        Executors.newSingleThreadExecutor().execute(() -> {
-            List<WidgetProviderGroup> groups = buildGroups();
+        adapter.execute(() -> {
+            List<WidgetProviderGroup> groups;
+            try {
+                groups = buildGroups();
+            } catch (RuntimeException e) {
+                // The provider list comes over one binder call, which can fail or be too large.
+                groups = new ArrayList<>();
+            }
+            List<WidgetProviderGroup> result = groups;
             runOnUiThread(() -> {
-                allGroups = groups;
-                applyFilter("");
+                if (destroyed) return;
+                allGroups = result;
+                loaded = true;
+                applyFilter(searchInput.getText().toString());
             });
         });
     }
@@ -121,17 +130,17 @@ public final class WidgetPickerActivity extends Activity {
             if (only != null && !only.equals(packageName)) continue;
             WidgetProviderGroup group = byPackage.get(packageName);
             if (group == null) {
-                group = new WidgetProviderGroup(packageName, appLabel(pm, packageName), appIcon(pm, packageName));
+                group = new WidgetProviderGroup(packageName, appLabel(pm, packageName), null);
                 byPackage.put(packageName, group);
             }
             group.widgets.add(info);
         }
 
         List<WidgetProviderGroup> groups = new ArrayList<>(byPackage.values());
-        Collections.sort(groups, (a, b) -> a.appLabel.toLowerCase().compareTo(b.appLabel.toLowerCase()));
+        Collections.sort(groups, (a, b) -> com.piko.launcher.core.SearchEngine.fold(a.appLabel).compareTo(com.piko.launcher.core.SearchEngine.fold(b.appLabel)));
         for (WidgetProviderGroup group : groups) {
             Collections.sort(group.widgets, (a, b) ->
-                    adapter.label(a).toLowerCase().compareTo(adapter.label(b).toLowerCase()));
+                    com.piko.launcher.core.SearchEngine.fold(adapter.label(a)).compareTo(com.piko.launcher.core.SearchEngine.fold(adapter.label(b))));
         }
         return groups;
     }
@@ -145,16 +154,10 @@ public final class WidgetPickerActivity extends Activity {
         }
     }
 
-    private Drawable appIcon(PackageManager pm, String packageName) {
-        try {
-            return pm.getApplicationIcon(packageName);
-        } catch (PackageManager.NameNotFoundException e) {
-            return com.piko.launcher.util.Compat.drawable(getResources(), R.drawable.ic_placeholder_app);
-        }
-    }
-
     private void applyFilter(String rawQuery) {
-        String query = rawQuery.trim().toLowerCase();
+        // Nothing to filter yet; the text typed so far is applied once the list is loaded.
+        if (!loaded) return;
+        String query = com.piko.launcher.core.SearchEngine.fold(rawQuery.trim());
         boolean searching = !com.piko.launcher.util.Compat.isEmpty(query);
 
         List<WidgetProviderGroup> filtered = new ArrayList<>();
@@ -163,14 +166,14 @@ public final class WidgetPickerActivity extends Activity {
                 filtered.add(group);
                 continue;
             }
-            boolean groupMatches = group.appLabel.toLowerCase().contains(query);
+            boolean groupMatches = com.piko.launcher.core.SearchEngine.fold(group.appLabel).contains(query);
             if (groupMatches) {
                 filtered.add(group);
                 continue;
             }
             WidgetProviderGroup partial = new WidgetProviderGroup(group.packageName, group.appLabel, group.appIcon);
             for (AppWidgetProviderInfo info : group.widgets) {
-                if (adapter.label(info).toLowerCase().contains(query)) {
+                if (com.piko.launcher.core.SearchEngine.fold(adapter.label(info)).contains(query)) {
                     partial.widgets.add(info);
                 }
             }
@@ -183,12 +186,17 @@ public final class WidgetPickerActivity extends Activity {
 
         if (searching || getIntent().getStringExtra(EXTRA_PACKAGE) != null) {
             for (int i = 0; i < filtered.size(); i++) list.expandGroup(i);
+        } else if (wasSearching) {
+            // Expansion is kept by position, so the search's open rows would stay open on unrelated apps.
+            for (int i = 0; i < filtered.size(); i++) list.collapseGroup(i);
         }
+        wasSearching = searching;
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        destroyed = true;
         adapter.shutdown();
     }
 }

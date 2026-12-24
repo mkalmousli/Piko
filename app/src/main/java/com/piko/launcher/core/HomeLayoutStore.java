@@ -34,7 +34,8 @@ public final class HomeLayoutStore {
         try {
             JSONArray arr = new JSONArray(raw);
             for (int i = 0; i < arr.length(); i++) {
-                result.add(HomeItem.fromJson(arr.getJSONObject(i)));
+                org.json.JSONObject o = arr.optJSONObject(i);
+                if (o != null) result.add(HomeItem.fromJson(o));   // a damaged entry must not lose the ones after it
             }
         } catch (JSONException ignored) {
         }
@@ -43,9 +44,11 @@ public final class HomeLayoutStore {
 
     public void saveAll(List<HomeItem> items) {
         JSONArray arr = new JSONArray();
-        try {
-            for (HomeItem item : items) arr.put(item.toJson());
-        } catch (JSONException ignored) {
+        for (HomeItem item : items) {
+            try {
+                arr.put(item.toJson());
+            } catch (JSONException ignored) {
+            }
         }
         com.piko.launcher.util.Compat.apply(sp.edit().putString(KEY_ITEMS, arr.toString()));
     }

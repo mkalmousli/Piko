@@ -16,19 +16,50 @@ public final class SettingsUi {
     final Activity activity;
     final LinearLayout root;
     final ScrollView scroll;
+    /** Scroll offset to restore on the first layout, when a screen rebuilds itself after a change. */
+    private int restoreY;
 
     SettingsUi(Activity activity, String title) {
         this.activity = activity;
-        scroll = new ScrollView(activity);
+        View previous = activity.findViewById(R.id.settings_scroll);
+        if (previous != null) restoreY = previous.getScrollY();
+        scroll = new ScrollView(activity) {
+            @Override
+            protected void onLayout(boolean changed, int l, int t, int r, int b) {
+                super.onLayout(changed, l, t, r, b);
+                if (restoreY > 0) scrollTo(0, restoreY);
+                restoreY = 0;
+            }
+        };
+        scroll.setId(R.id.settings_scroll);
         scroll.setBackgroundColor(activity.getResources().getColor(R.color.piko_bg));
         root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(20);
-        root.setPadding(pad, dp(36), pad, dp(32));
         root.setPadding(pad, dp(8), pad, dp(32));
         scroll.addView(root);
         activity.setContentView(scroll);
         installAppBar(activity, title);
+    }
+
+    /** For screens that bring their own scrolling list: the content fills the window instead of scrolling. */
+    void fixed() {
+        android.view.ViewGroup column = (android.view.ViewGroup) scroll.getParent();
+        int index = column.indexOfChild(scroll);
+        android.view.ViewGroup.LayoutParams lp = scroll.getLayoutParams();
+        scroll.removeView(root);
+        column.removeViewAt(index);
+        root.setPadding(root.getPaddingLeft(), root.getPaddingTop(), root.getPaddingRight(), 0);
+        column.addView(root, index, lp);
+    }
+
+    /** Starts a system or other app's screen, or shows a toast when this device doesn't have it. */
+    static void open(Activity activity, android.content.Intent intent) {
+        try {
+            activity.startActivity(intent);
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            android.widget.Toast.makeText(activity, R.string.no_handler, android.widget.Toast.LENGTH_SHORT).show();
+        }
     }
 
     /** Wraps the activity's current content under a top bar with a back arrow and the screen title. */

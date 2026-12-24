@@ -4,11 +4,11 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.util.DisplayMetrics;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
@@ -20,10 +20,10 @@ import android.widget.Toast;
 import com.piko.launcher.R;
 import com.piko.launcher.core.Background;
 import com.piko.launcher.core.Prefs;
+import com.piko.launcher.util.Images;
 
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.InputStream;
 
 /** Choose the home background: default, solid colour, gradient, system wallpaper or an image. */
 public final class BackgroundActivity extends Activity {
@@ -56,7 +56,7 @@ public final class BackgroundActivity extends Activity {
     private void commit() {
         prefs.setBackground(mode, c1, c2, angle, image, dim);
         prefs.bumpLayoutRevision();
-        if (preview != null) com.piko.launcher.util.Compat.setBackground(preview, Background.build(prefs));
+        if (preview != null) com.piko.launcher.util.Compat.setBackground(preview, previewDrawable());
     }
 
     private void build() {
@@ -136,9 +136,9 @@ public final class BackgroundActivity extends Activity {
     }
 
     private android.graphics.drawable.Drawable previewDrawable() {
-        android.graphics.drawable.Drawable d = Background.build(prefs);
+        android.graphics.drawable.Drawable d = Background.build(mode, c1, c2, angle, image, dim);
         if (d == null) return new android.graphics.drawable.ColorDrawable(getResources().getColor(R.color.piko_bg));
-        if (mode == Prefs.BG_WALLPAPER) return new android.graphics.drawable.ColorDrawable(0xFF555B6A);
+        if (mode == Prefs.BG_WALLPAPER) return Background.build(Prefs.BG_COLOR, 0xFF555B6A, 0, 0, null, dim);
         return d;
     }
 
@@ -193,8 +193,13 @@ public final class BackgroundActivity extends Activity {
     }
 
     private void pickImage() {
-        startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).setType("image/*")
-                .addCategory(Intent.CATEGORY_OPENABLE), REQ_IMAGE);
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).setType("image/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE), REQ_IMAGE);
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            mode = prefs.bgMode();
+            Toast.makeText(this, R.string.no_handler, Toast.LENGTH_SHORT).show();
+        }
     }
 
     @Override
@@ -206,48 +211,64 @@ public final class BackgroundActivity extends Activity {
             build();
             return;
         }
-        String path = saveImage(data.getData());
-        if (path == null) {
-            Toast.makeText(this, R.string.widget_add_failed, Toast.LENGTH_SHORT).show();
-            return;
-        }
-        image = path;
-        mode = Prefs.BG_IMAGE;
-        commit();
-        build();
+        Uri uri = data.getData();
+        // Decoding and re-encoding a full-size photo takes seconds on slow phones.
+        new Thread(() -> {
+            String path = saveImage(uri);
+            // Decode it here as well, so showing the preview doesn't have to.
+            if (path != null) Background.build(Prefs.BG_IMAGE, c1, c2, angle, path, 0);
+            runOnUiThread(() -> {
+                if (path == null) {
+                    mode = prefs.bgMode();
+                    Toast.makeText(this, R.string.widget_add_failed, Toast.LENGTH_SHORT).show();
+                } else {
+                    image = path;
+                    mode = Prefs.BG_IMAGE;
+                    commit();
+                    deleteOldImages(path);
+                }
+                if (!isFinishing()) build();
+            });
+        }).start();
+    }
+
+    /** Every pick is stored under a new name; without this the replaced ones would pile up. */
+    private void deleteOldImages(String keep) {
+        File[] files = new File(getFilesDir(), "backgrounds").listFiles();
+        if (files == null) return;
+        for (File f : files) if (!f.getAbsolutePath().equals(keep)) f.delete();
     }
 
     /** Centre-crops to the screen's aspect ratio and stores it privately, so it fills the window exactly. */
     private String saveImage(Uri uri) {
         try {
-            int sw = getResources().getDisplayMetrics().widthPixels;
-            int sh = getResources().getDisplayMetrics().heightPixels;
-            BitmapFactory.Options bounds = new BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            try (InputStream in = getContentResolver().openInputStream(uri)) {
-                BitmapFactory.decodeStream(in, null, bounds);
-            }
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = Math.max(1, Math.min(bounds.outWidth / sw, bounds.outHeight / sh));
-            Bitmap src;
-            try (InputStream in = getContentResolver().openInputStream(uri)) {
-                src = BitmapFactory.decodeStream(in, null, opts);
-            }
+            // The background sits behind the system bars too, so use the full screen size where it is known.
+            DisplayMetrics dm = new DisplayMetrics();
+            if (android.os.Build.VERSION.SDK_INT >= 17) getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+            else getWindowManager().getDefaultDisplay().getMetrics(dm);
+            int sw = Math.min(dm.widthPixels, dm.heightPixels);
+            int sh = Math.max(dm.widthPixels, dm.heightPixels);
+            Bitmap src = Images.decode(getContentResolver(), uri, sw, sh);
             if (src == null) return null;
             float target = sw / (float) sh;
             int w = src.getWidth(), h = src.getHeight();
             int cw = w, ch = h;
             if (w / (float) h > target) cw = Math.round(h * target); else ch = Math.round(w / target);
+            cw = Math.max(1, Math.min(cw, w));
+            ch = Math.max(1, Math.min(ch, h));
             Bitmap crop = Bitmap.createBitmap(src, (w - cw) / 2, (h - ch) / 2, cw, ch);
             Bitmap out = cw > sw ? Bitmap.createScaledBitmap(crop, sw, sh, true) : crop;
             File dir = new File(getFilesDir(), "backgrounds");
             dir.mkdirs();
             File file = new File(dir, "bg_" + System.currentTimeMillis() + ".jpg");
+            boolean ok;
             try (FileOutputStream os = new FileOutputStream(file)) {
-                out.compress(Bitmap.CompressFormat.JPEG, 92, os);
+                ok = out.compress(Bitmap.CompressFormat.JPEG, 92, os);
             }
-            return file.getAbsolutePath();
-        } catch (Exception e) {
+            if (ok) return file.getAbsolutePath();
+            file.delete();
+            return null;
+        } catch (Exception | OutOfMemoryError e) {
             return null;
         }
     }

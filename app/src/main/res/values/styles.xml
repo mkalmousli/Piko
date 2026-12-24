@@ -10,12 +10,6 @@
         <item name="android:windowFullscreen">false</item>
     </style>
 
-    <style name="Piko.Theme.Transparent" parent="Piko.Theme">
-        <item name="android:windowIsTranslucent">true</item>
-        <item name="android:windowBackground">@android:color/transparent</item>
-        <item name="android:windowAnimationStyle">@null</item>
-    </style>
-
     <style name="Piko.Text" parent="">
         <item name="android:textColor">@color/piko_text_primary</item>
     </style>
@@ -23,25 +17,5 @@
     <style name="Piko.Text.Label">
         <item name="android:textColor">@color/piko_text_primary</item>
         <item name="android:textSize">13sp</item>
-    </style>
-
-    <style name="Piko.Text.Hint">
-        <item name="android:textColor">@color/piko_text_hint</item>
-        <item name="android:textSize">15sp</item>
-    </style>
-
-    <style name="StepperButton">
-        <item name="android:layout_width">32dp</item>
-        <item name="android:layout_height">32dp</item>
-        <item name="android:background">@drawable/bg_pressable</item>
-        <item name="android:scaleType">center</item>
-    </style>
-
-    <style name="StepperValue">
-        <item name="android:layout_width">28dp</item>
-        <item name="android:layout_height">wrap_content</item>
-        <item name="android:gravity">center</item>
-        <item name="android:textColor">@color/piko_text_primary</item>
-        <item name="android:textSize">15sp</item>
     </style>
 </resources>

@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- getIdentifier() is only ever called on other apps' resources, so unreferenced ones here are safe to drop. -->
+<resources xmlns:tools="http://schemas.android.com/tools" tools:shrinkMode="strict" />

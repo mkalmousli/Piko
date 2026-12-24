@@ -8,8 +8,10 @@ android {
         applicationId "com.piko.launcher"
         minSdkVersion 1
         targetSdkVersion 34
-        versionCode 5
-        versionName "1.4.0"
+        versionCode 6
+        versionName "1.5.0"
+        // PNGs for Android below 5.0 are committed (drawable/, drawable-xxhdpi/), so none are generated per vector.
+        vectorDrawables.generatedDensities = []
     }
 
     // Release signing is supplied by CI (or a local shell) via environment variables;
@@ -29,6 +31,10 @@ android {
     buildTypes {
         release {
             minifyEnabled true
+            shrinkResources true
+            // Icons are committed already optimised; recompressing them only costs build time and bytes.
+            crunchPngs false
+            vcsInfo { include false }
             signingConfig System.getenv("PIKO_KEYSTORE_FILE") ? signingConfigs.release : signingConfigs.debug
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
@@ -46,6 +52,17 @@ android {
     lint {
         abortOnError false
         checkReleaseBuilds false
+    }
+
+    dependenciesInfo {
+        includeInApk false
+        includeInBundle false
+    }
+
+    packagingOptions {
+        resources {
+            excludes += ['META-INF/com/android/build/gradle/app-metadata.properties']
+        }
     }
 
     buildFeatures {

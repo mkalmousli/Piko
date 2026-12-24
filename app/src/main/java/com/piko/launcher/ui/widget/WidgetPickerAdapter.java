@@ -2,6 +2,8 @@ package com.piko.launcher.ui.widget;
 
 import android.appwidget.AppWidgetProviderInfo;
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -25,7 +27,7 @@ public final class WidgetPickerAdapter extends BaseExpandableListAdapter {
     private final Context context;
     private List<WidgetProviderGroup> groups = new ArrayList<>();
     private final ConcurrentHashMap<String, String> labels = new ConcurrentHashMap<>();
-    private final com.piko.launcher.util.LruCache<String, Drawable> previews = new com.piko.launcher.util.LruCache<>(48);
+    private final com.piko.launcher.util.LruCache<String, Bitmap> images = new com.piko.launcher.util.LruCache<>(96);
     private final ExecutorService loader = Executors.newFixedThreadPool(2);
     private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -49,8 +51,64 @@ public final class WidgetPickerAdapter extends BaseExpandableListAdapter {
         return l;
     }
 
+    /** Runs work on the picker's own threads, which end with {@link #shutdown}. */
+    void execute(Runnable work) {
+        if (loader.isShutdown()) return;
+        loader.execute(work);
+    }
+
     public void shutdown() {
         loader.shutdownNow();
+        main.removeCallbacksAndMessages(null);
+    }
+
+    private interface Source {
+        Drawable load();
+    }
+
+    /** Shows the cached image for key, or loads it off the UI thread scaled down to the size it is shown at. */
+    private void showImage(ImageView view, String key, int widthDp, int heightDp, Source source) {
+        view.setTag(key);
+        Bitmap cached = images.get(key);
+        view.setImageBitmap(cached);
+        if (cached != null) return;
+        float d = context.getResources().getDisplayMetrics().density;
+        execute(() -> {
+            // The list asks for the same row several times while measuring.
+            Bitmap loaded = images.get(key);
+            if (loaded == null) loaded = render(source, Math.round(widthDp * d), Math.round(heightDp * d));
+            if (loaded == null || loader.isShutdown()) return;
+            images.put(key, loaded);
+            Bitmap result = loaded;
+            main.post(() -> {
+                if (key.equals(view.getTag())) view.setImageBitmap(result);
+            });
+        });
+    }
+
+    private Bitmap render(Source source, int maxW, int maxH) {
+        Bitmap b = null;
+        try {
+            b = fit(source.load(), maxW, maxH);
+        } catch (Exception | OutOfMemoryError ignored) {
+            // Another app's image can be broken or enormous.
+        }
+        return b != null ? b
+                : fit(com.piko.launcher.util.Compat.drawable(context.getResources(), R.drawable.ic_placeholder_app), maxW, maxH);
+    }
+
+    private static Bitmap fit(Drawable d, int maxW, int maxH) {
+        if (d == null) return null;
+        int w = d.getIntrinsicWidth(), h = d.getIntrinsicHeight();
+        if (w <= 0 || h <= 0) {
+            w = maxW;
+            h = maxH;
+        }
+        float scale = Math.min(maxW / (float) w, maxH / (float) h);
+        Bitmap b = Bitmap.createBitmap(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)), Bitmap.Config.ARGB_8888);
+        d.setBounds(0, 0, b.getWidth(), b.getHeight());
+        d.draw(new Canvas(b));
+        return b;
     }
 
     public void submit(List<WidgetProviderGroup> newGroups) {
@@ -100,7 +158,14 @@ public final class WidgetPickerAdapter extends BaseExpandableListAdapter {
             view = LayoutInflater.from(context).inflate(R.layout.item_widget_group, parent, false);
         }
         WidgetProviderGroup group = groups.get(groupPosition);
-        ((ImageView) view.findViewById(R.id.app_icon)).setImageDrawable(group.appIcon);
+        showImage(view.findViewById(R.id.app_icon), "app:" + group.packageName, 28, 28, () -> {
+            if (group.appIcon != null) return group.appIcon;
+            try {
+                return context.getPackageManager().getApplicationIcon(group.packageName);
+            } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+                return null;
+            }
+        });
         ((TextView) view.findViewById(R.id.app_label)).setText(group.appLabel);
         int count = group.widgets.size();
         ((TextView) view.findViewById(R.id.widget_count)).setText(String.valueOf(count));
@@ -119,22 +184,10 @@ public final class WidgetPickerAdapter extends BaseExpandableListAdapter {
         TextView size = view.findViewById(R.id.widget_size);
 
         label.setText(label(info));
-        size.setText(info.minWidth + "×" + info.minHeight + " dp");
-        final String key = info.provider.flattenToString();
-        preview.setTag(key);
-        Drawable cached = previews.get(key);
-        if (cached != null) {
-            preview.setImageDrawable(cached);
-        } else {
-            preview.setImageDrawable(null);
-            loader.execute(() -> {
-                Drawable d = loadPreview(info);
-                previews.put(key, d);
-                main.post(() -> {
-                    if (key.equals(preview.getTag())) preview.setImageDrawable(d);
-                });
-            });
-        }
+        // The framework has already converted the declared dp to pixels.
+        float d = context.getResources().getDisplayMetrics().density;
+        size.setText(Math.round(info.minWidth / d) + "×" + Math.round(info.minHeight / d) + " dp");
+        showImage(preview, info.provider.flattenToString(), 84, 64, () -> loadPreview(info));
         return view;
     }
 
@@ -144,18 +197,15 @@ public final class WidgetPickerAdapter extends BaseExpandableListAdapter {
             preview = android.os.Build.VERSION.SDK_INT >= 21 ? info.loadPreviewImage(context, 0)
                     : (info.previewImage == 0 ? null
                     : context.getPackageManager().getDrawable(info.provider.getPackageName(), info.previewImage, null));
-        } catch (Exception ignored) {
+        } catch (Exception | OutOfMemoryError ignored) {
         }
         if (preview == null) {
             try {
                 preview = android.os.Build.VERSION.SDK_INT >= 21 ? info.loadIcon(context, 0)
                         : (info.icon == 0 ? null
                         : context.getPackageManager().getDrawable(info.provider.getPackageName(), info.icon, null));
-            } catch (Exception ignored) {
+            } catch (Exception | OutOfMemoryError ignored) {
             }
-        }
-        if (preview == null) {
-            preview = com.piko.launcher.util.Compat.drawable(context.getResources(), R.drawable.ic_placeholder_app);
         }
         return preview;
     }

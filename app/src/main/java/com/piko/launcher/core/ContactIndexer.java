@@ -35,9 +35,12 @@ public final class ContactIndexer {
     private final Context appContext;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final CopyOnWriteArrayList<ContactInfo> contacts = new CopyOnWriteArrayList<>();
+    /** Never modified once assigned; null until the first load. */
+    private volatile List<ContactInfo> contacts;
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
-    private final AtomicBoolean loaded = new AtomicBoolean(false);
+    private final AtomicBoolean queued = new AtomicBoolean(false);
+    private final Runnable reload = this::loadAsync;
+    private static final long SETTLE_MS = 500;
     private final AtomicBoolean observerRegistered = new AtomicBoolean(false);
 
     private ContactIndexer(Context context) {
@@ -50,12 +53,13 @@ public final class ContactIndexer {
     }
 
     public List<ContactInfo> snapshot() {
-        return new ArrayList<>(contacts);
+        List<ContactInfo> current = contacts;
+        return current == null ? new ArrayList<>() : new ArrayList<>(current);
     }
 
     public void addListener(Listener l) {
         listeners.add(l);
-        if (loaded.get()) l.onContactsReady(snapshot());
+        if (contacts != null) l.onContactsReady(snapshot());
     }
 
     public void removeListener(Listener l) {
@@ -63,22 +67,40 @@ public final class ContactIndexer {
     }
 
     public void loadAsync() {
-        if (PermissionUtil.has(appContext, android.Manifest.permission.READ_CONTACTS)) {
-            registerContentObserver();
-        }
         if (!PermissionUtil.has(appContext, android.Manifest.permission.READ_CONTACTS)) {
-            contacts.clear();
-            loaded.set(true);
-            notifyListeners();
+            publish(new ArrayList<>());
             return;
         }
+        registerContentObserver();
+        if (!queued.compareAndSet(false, true)) return;   // one that hasn't started yet will see the latest state
         executor.execute(() -> {
-            List<ContactInfo> fresh = queryAllContacts();
-            contacts.clear();
-            contacts.addAll(fresh);
-            loaded.set(true);
-            notifyListeners();
+            queued.set(false);
+            try {
+                publish(queryAllContacts());
+            } catch (SecurityException e) {
+                publish(new ArrayList<>());   // permission revoked between the check and the query
+            } catch (RuntimeException e) {
+                // The contacts provider itself failed: keep what we have.
+                if (contacts == null) publish(new ArrayList<>());
+            }
         });
+    }
+
+    private synchronized void publish(List<ContactInfo> fresh) {
+        if (sameContacts(contacts, fresh)) return;
+        contacts = fresh;
+        mainHandler.post(() -> {
+            for (Listener l : listeners) l.onContactsReady(new ArrayList<>(fresh));
+        });
+    }
+
+    private static boolean sameContacts(List<ContactInfo> a, List<ContactInfo> b) {
+        if (a == null || a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            ContactInfo x = a.get(i), y = b.get(i);
+            if (x.contactId != y.contactId || !x.name.equals(y.name) || !x.phoneNumber.equals(y.phoneNumber)) return false;
+        }
+        return true;
     }
 
     private List<ContactInfo> queryAllContacts() {
@@ -102,17 +124,8 @@ public final class ContactIndexer {
                     byContactId.put(id, new ContactInfo(id, name, number));
                 }
             }
-        } catch (SecurityException ignored) {
-            // Permission revoked between the check and the query; treat as empty.
         }
         return new ArrayList<>(byContactId.values());
-    }
-
-    private void notifyListeners() {
-        List<ContactInfo> snap = snapshot();
-        mainHandler.post(() -> {
-            for (Listener l : listeners) l.onContactsReady(snap);
-        });
     }
 
     private void registerContentObserver() {
@@ -122,7 +135,9 @@ public final class ContactIndexer {
                 new ContentObserver(mainHandler) {
                     @Override
                     public void onChange(boolean selfChange) {
-                        loadAsync();
+                        // A sync reports every contact on its own; read them once it pauses.
+                        mainHandler.removeCallbacks(reload);
+                        mainHandler.postDelayed(reload, SETTLE_MS);
                     }
                 });
     }

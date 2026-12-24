@@ -7,7 +7,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Per-app overrides the user set from the "Edit app" screen: a rename, extra
@@ -19,6 +21,8 @@ public final class AppCustomizationStore {
     private static final String FILE = "piko_app_customization";
 
     private final SharedPreferences sp;
+    /** Parsed entries, valid as long as {@link Parsed#raw} is what the preferences hold. */
+    private final Map<String, Parsed> parsed = new HashMap<>();
 
     private static AppCustomizationStore instance;
 
@@ -38,9 +42,28 @@ public final class AppCustomizationStore {
         public boolean hideLabel;
     }
 
-    public Entry get(String key) {
+    private static final class Parsed {
+        final String raw;
+        final Entry entry;
+
+        Parsed(String raw, Entry entry) {
+            this.raw = raw;
+            this.entry = entry;
+        }
+    }
+
+    /** Null when the app isn't customised. The entry is shared: treat it as read-only. */
+    public synchronized Entry get(String key) {
         String raw = sp.getString(key, null);
         if (raw == null) return null;
+        Parsed known = parsed.get(key);
+        if (known != null && known.raw.equals(raw)) return known.entry;
+        Entry entry = parse(raw);
+        parsed.put(key, new Parsed(raw, entry));
+        return entry;
+    }
+
+    private static Entry parse(String raw) {
         try {
             JSONObject o = new JSONObject(raw);
             Entry e = new Entry();

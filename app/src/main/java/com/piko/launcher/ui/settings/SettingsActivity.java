@@ -7,8 +7,10 @@ import android.os.Bundle;
 import android.widget.Toast;
 
 import com.piko.launcher.R;
+import com.piko.launcher.core.HomeItem;
 import com.piko.launcher.core.HomeLayoutStore;
 import com.piko.launcher.core.Prefs;
+import com.piko.launcher.ui.widget.WidgetHostController;
 
 /** Grid geometry, default page, behaviour and links to the detail screens. */
 public final class SettingsActivity extends Activity {
@@ -82,6 +84,11 @@ public final class SettingsActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle(R.string.settings_reset_layout)
                 .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    for (HomeItem item : HomeLayoutStore.get(this).loadAll()) {
+                        if (item.type == HomeItem.TYPE_WIDGET && item.appWidgetId >= 0 && WidgetHostController.SUPPORTED) {
+                            WidgetHostController.get(this).deleteAppWidgetId(item.appWidgetId);
+                        }
+                    }
                     HomeLayoutStore.get(this).clear();
                     prefs.bumpLayoutRevision();
                     Toast.makeText(this, R.string.settings_reset_layout, Toast.LENGTH_SHORT).show();

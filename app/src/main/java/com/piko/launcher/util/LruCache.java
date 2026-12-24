@@ -1,7 +1,9 @@
 package com.piko.launcher.util;
 
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /** Minimal stand-in for android.util.LruCache, which only exists from Android 3.1. */
@@ -33,6 +35,17 @@ public class LruCache<K, V> {
             it.remove();
         }
         return old;
+    }
+
+    public synchronized V remove(K key) {
+        V old = map.remove(key);
+        if (old != null) size -= sizeOf(key, old);
+        return old;
+    }
+
+    /** A copy of the current keys, safe to iterate while the cache changes. */
+    public synchronized List<K> keys() {
+        return new ArrayList<>(map.keySet());
     }
 
     public synchronized void evictAll() {

@@ -1,8 +1,6 @@
 package com.piko.launcher.util;
 
 import android.content.ActivityNotFoundException;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.ContentUris;
 import android.content.Context;
@@ -39,7 +37,7 @@ public final class IntentUtil {
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         try {
             context.startActivity(intent);
-        } catch (ActivityNotFoundException e) {
+        } catch (ActivityNotFoundException | SecurityException e) {
             Toast.makeText(context, R.string.no_results, Toast.LENGTH_SHORT).show();
         }
     }
@@ -48,7 +46,16 @@ public final class IntentUtil {
         Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
         intent.setData(Uri.parse("package:" + packageName));
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        context.startActivity(intent);
+        start(context, intent);
+    }
+
+    /** Starts the intent, or shows a toast when nothing can (or may) handle it. */
+    private static void start(Context context, Intent intent) {
+        try {
+            context.startActivity(intent);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            Toast.makeText(context, R.string.no_handler, Toast.LENGTH_SHORT).show();
+        }
     }
 
     public static void uninstall(Context context, String packageName) {
@@ -73,25 +80,25 @@ public final class IntentUtil {
     public static void dial(Context context, String phoneNumber) {
         Intent intent = new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(phoneNumber)));
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        context.startActivity(intent);
+        start(context, intent);
     }
 
     /** Places the call directly. Caller must already hold CALL_PHONE. */
     public static void callDirect(Context context, String phoneNumber) {
         Intent intent = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(phoneNumber)));
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        context.startActivity(intent);
+        try {
+            context.startActivity(intent);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            dial(context, phoneNumber);
+        }
     }
 
     /** Opens the default SMS app with a conversation pre-selected; no permission required. */
     public static void sendSms(Context context, String phoneNumber) {
         Intent intent = new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(phoneNumber)));
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            context.startActivity(intent);
-        } catch (ActivityNotFoundException e) {
-            Toast.makeText(context, R.string.no_results, Toast.LENGTH_SHORT).show();
-        }
+        start(context, intent);
     }
 
     public static boolean isWhatsAppInstalled(Context context) {
@@ -104,15 +111,15 @@ public final class IntentUtil {
             Toast.makeText(context, R.string.whatsapp_not_installed, Toast.LENGTH_SHORT).show();
             return;
         }
-        String digits = onlyDigits(phoneNumber);
+        String digits = internationalDigits(context, phoneNumber);
         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/" + digits));
         Compat.setPackage(intent, pkg);
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
             context.startActivity(intent);
-        } catch (ActivityNotFoundException e) {
+        } catch (ActivityNotFoundException | SecurityException e) {
             Compat.setPackage(intent, null);
-            context.startActivity(intent);
+            start(context, intent);
         }
     }
 
@@ -122,7 +129,7 @@ public final class IntentUtil {
             Toast.makeText(context, R.string.whatsapp_not_installed, Toast.LENGTH_SHORT).show();
             return;
         }
-        String jid = onlyDigits(phoneNumber) + "@s.whatsapp.net";
+        String jid = internationalDigits(context, phoneNumber) + "@s.whatsapp.net";
         Intent intent = new Intent(Intent.ACTION_VIEW);
         Compat.setPackage(intent, pkg);
         intent.setClassName(pkg, pkg + ".voipcalling.VoipActivity");
@@ -158,11 +165,7 @@ public final class IntentUtil {
         String url = com.piko.launcher.core.Prefs.get(context).engineById(engineId).urlFor(query);
         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            context.startActivity(intent);
-        } catch (ActivityNotFoundException e) {
-            Toast.makeText(context, R.string.no_results, Toast.LENGTH_SHORT).show();
-        }
+        start(context, intent);
     }
 
     /** Opens the system Contacts app on this contact's detail page. */
@@ -171,11 +174,7 @@ public final class IntentUtil {
         Uri uri = ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, contactId);
         Intent intent = new Intent(Intent.ACTION_VIEW, uri);
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            context.startActivity(intent);
-        } catch (ActivityNotFoundException e) {
-            Toast.makeText(context, R.string.no_results, Toast.LENGTH_SHORT).show();
-        }
+        start(context, intent);
     }
 
     public static void copyToClipboard(Context context, String label, String text) {
@@ -183,7 +182,48 @@ public final class IntentUtil {
         Toast.makeText(context, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show();
     }
 
-    private static String onlyDigits(String phoneNumber) {
-        return phoneNumber == null ? "" : phoneNumber.replaceAll("[^0-9+]", "").replaceFirst("^\\+", "");
+    /** WhatsApp only accepts full international numbers: digits with the country code, no "+", "00" or "(0)". */
+    private static String internationalDigits(Context context, String phoneNumber) {
+        if (phoneNumber == null) return "";
+        String number = phoneNumber.trim();
+        // Anything after a pause or extension mark is dialled later and isn't part of the number.
+        for (int i = 0; i < number.length(); i++) {
+            char c = number.charAt(i);
+            if (c == ',' || c == ';') {
+                number = number.substring(0, i);
+                break;
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        boolean plus = number.startsWith("+");
+        if (plus) number = number.replace("(0)", "");
+        for (int i = 0; i < number.length(); i++) {
+            int digit = Character.digit(number.charAt(i), 10);
+            if (digit >= 0) sb.append(digit);
+        }
+        String digits = sb.toString();
+        if (plus) return digits;
+        String local = toInternational(context, digits);
+        if (local != null) return local;
+        return digits.startsWith("00") ? digits.substring(2) : digits;
+    }
+
+    /** Adds the SIM's (or network's) country code to a national number; null when that isn't possible. */
+    private static String toInternational(Context context, String digits) {
+        if (android.os.Build.VERSION.SDK_INT < 21) return null;
+        android.telephony.TelephonyManager tm = (android.telephony.TelephonyManager)
+                context.getSystemService(Context.TELEPHONY_SERVICE);
+        if (tm == null) return null;
+        try {
+            String country = tm.getSimCountryIso();
+            if (country == null || country.length() == 0) country = tm.getNetworkCountryIso();
+            if (country == null || country.length() == 0) return null;
+            String e164 = android.telephony.PhoneNumberUtils.formatNumberToE164(
+                    digits, country.toUpperCase(java.util.Locale.ENGLISH));
+            return e164 == null ? null : e164.substring(1);
+        } catch (RuntimeException e) {
+            // Devices without telephony may throw instead of returning an empty country.
+            return null;
+        }
     }
 }

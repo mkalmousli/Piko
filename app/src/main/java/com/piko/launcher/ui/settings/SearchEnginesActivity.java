@@ -90,25 +90,39 @@ public final class SearchEnginesActivity extends Activity {
         box.setPadding(pad, pad / 2, pad, 0);
         EditText name = new EditText(this);
         name.setHint("Name (e.g. Gemini)");
+        name.setSingleLine(true);
         EditText url = new EditText(this);
         url.setHint("URL, use %s for the query");
-        com.piko.launcher.util.Compat.setInputType(url, InputType.TYPE_TEXT_VARIATION_URI);
+        url.setSingleLine(true);
+        com.piko.launcher.util.Compat.setInputType(url, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         box.addView(name);
         box.addView(url);
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Add engine")
                 .setView(box)
-                .setPositiveButton(android.R.string.ok, (d, w) -> {
-                    String n = name.getText().toString().trim();
-                    String u = url.getText().toString().trim();
-                    if (com.piko.launcher.util.Compat.isEmpty(n) || !u.startsWith("http")) {
-                        Toast.makeText(this, "Enter a name and an http(s) URL", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    prefs.addCustomEngine(n, u);
-                    build();
-                })
+                .setPositiveButton(android.R.string.ok, null)
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
+        // Replaces the default click handler so a typo doesn't close the dialog and discard the input.
+        View ok = dialog.findViewById(android.R.id.button1);
+        if (ok != null) ok.setOnClickListener(v -> {
+            String n = name.getText().toString().trim();
+            String u = url.getText().toString().trim();
+            if (com.piko.launcher.util.Compat.isEmpty(n) || !isWebUrl(u)) {
+                Toast.makeText(this, "Enter a name and an http(s) URL", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            prefs.addCustomEngine(n, u);
+            dialog.dismiss();
+            build();
+        });
+    }
+
+    private static boolean isWebUrl(String url) {
+        android.net.Uri uri = android.net.Uri.parse(url.replace("%s", ""));
+        String scheme = uri.getScheme(), host = uri.getHost();
+        // Browsers only register for lower-case schemes, so "HTTP://" would open nothing.
+        return ("http".equals(scheme) || "https".equals(scheme))
+                && host != null && host.length() > 0 && url.indexOf(' ') < 0;
     }
 }

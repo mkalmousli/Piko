@@ -1,11 +1,9 @@
 package com.piko.launcher.ui.settings;
 
 import android.app.Activity;
-import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -23,10 +21,10 @@ import com.piko.launcher.core.AppCustomizationStore;
 import com.piko.launcher.core.AppInfo;
 import com.piko.launcher.core.IconCache;
 import com.piko.launcher.core.Prefs;
+import com.piko.launcher.util.Images;
 
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.InputStream;
 import java.io.OutputStream;
 
 /** Rename an app, add extra search tags, or swap its icon for a custom image. */
@@ -48,7 +46,10 @@ public final class AppEditActivity extends Activity {
 
     private AppCustomizationStore store;
     private String pkg, act, key, rawLabel;
-    private String pendingIconPath;
+    private String pendingIconPath, savedIconPath;
+    /** Icon files created on this screen; all but the one that gets saved are deleted again. */
+    private java.util.ArrayList<String> created = new java.util.ArrayList<>();
+    private android.app.AlertDialog iconDialog;
     private ImageView iconPreview;
     private EditText nameInput, tagsInput;
     private android.widget.CompoundButton hideLabelSwitch;
@@ -63,10 +64,46 @@ public final class AppEditActivity extends Activity {
         key = pkg + "/" + act;
 
         AppCustomizationStore.Entry existing = store.get(key);
-        pendingIconPath = existing != null ? existing.iconPath : null;
+        savedIconPath = existing != null ? existing.iconPath : null;
+        pendingIconPath = savedIconPath;
+        if (savedInstanceState != null) {
+            pendingIconPath = savedInstanceState.getString("icon");
+            java.util.ArrayList<String> files = savedInstanceState.getStringArrayList("created");
+            if (files != null) created = files;
+        }
 
         setContentView(buildView(existing));
+        if (savedInstanceState != null) {
+            nameInput.setText(savedInstanceState.getString("name"));
+            tagsInput.setText(savedInstanceState.getString("tags"));
+            hideLabelSwitch.setChecked(savedInstanceState.getBoolean("hide"));
+        }
         SettingsUi.installAppBar(this, getString(R.string.menu_edit_app));
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putString("icon", pendingIconPath);
+        out.putStringArrayList("created", created);
+        out.putString("name", nameInput.getText().toString());
+        out.putString("tags", tagsInput.getText().toString());
+        out.putBoolean("hide", hideLabelSwitch.isChecked());
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (iconDialog != null) iconDialog.dismiss();
+        if (isFinishing()) {
+            AppCustomizationStore.Entry now = store.get(key);
+            String used = now == null ? null : now.iconPath;
+            if (savedIconPath != null) created.add(savedIconPath);
+            File dir = new File(getFilesDir(), "custom_icons");
+            for (String path : created) {
+                if (!path.equals(used) && dir.equals(new File(path).getParentFile())) new File(path).delete();
+            }
+        }
+        super.onDestroy();
     }
 
     private View buildView(AppCustomizationStore.Entry existing) {
@@ -123,6 +160,7 @@ public final class AppEditActivity extends Activity {
         resetBtn.setText(R.string.action_reset);
         resetBtn.setOnClickListener(v -> {
             store.clear(key);
+            IconCache.get(this).evict(null);
             Prefs.get(this).bumpLayoutRevision();
             Toast.makeText(this, R.string.action_reset, Toast.LENGTH_SHORT).show();
             finish();
@@ -153,38 +191,45 @@ public final class AppEditActivity extends Activity {
     }
 
     private void pickImage() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        Intent intent = new Intent(android.os.Build.VERSION.SDK_INT >= 19
+                ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_GET_CONTENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("image/*");
         try {
             startActivityForResult(intent, REQ_PICK_ICON);
         } catch (Exception e) {
-            Toast.makeText(this, R.string.no_results, Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, R.string.no_handler, Toast.LENGTH_SHORT).show();
         }
     }
 
     private void pickFromApps() {
-        android.content.pm.PackageManager pm = getPackageManager();
-        Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        java.util.List<android.content.pm.ResolveInfo> apps = pm.queryIntentActivities(main, 0);
-        java.util.Collections.sort(apps, (x, y) -> String.valueOf(x.loadLabel(pm)).compareToIgnoreCase(String.valueOf(y.loadLabel(pm))));
+        // The index already holds every label, sorted; only the icons still have to be loaded.
+        java.util.List<AppInfo> apps = com.piko.launcher.core.AppIndexer.get(this).snapshot();
         java.util.List<String> labels = new java.util.ArrayList<>();
-        for (android.content.pm.ResolveInfo ri : apps) labels.add(String.valueOf(ri.loadLabel(pm)));
-        showIconGrid(labels, i -> apps.get(i).loadIcon(pm));
+        for (AppInfo app : apps) labels.add(app.label);
+        android.content.pm.PackageManager pm = getPackageManager();
+        showIconGrid(labels, i -> pm.getActivityIcon(
+                new android.content.ComponentName(apps.get(i).packageName, apps.get(i).activityName)));
     }
 
     private void pickFromPack() {
         com.piko.launcher.core.IconPacks packs = com.piko.launcher.core.IconPacks.get(this);
-        java.util.List<String> names = packs.drawableNames();
-        if (com.piko.launcher.util.Compat.isEmpty(names)) {
-            Toast.makeText(this, "Choose an icon pack in Settings first", Toast.LENGTH_LONG).show();
-            return;
-        }
-        showIconGrid(names, i -> packs.drawableByName(names.get(i)));
+        // Parses the pack's whole icon list the first time.
+        new Thread(() -> {
+            java.util.List<String> names = packs.drawableNames();
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                if (com.piko.launcher.util.Compat.isEmpty(names)) {
+                    Toast.makeText(this, "Choose an icon pack in Settings first", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                showIconGrid(names, i -> packs.drawableByName(names.get(i)));
+            });
+        }).start();
     }
 
     private interface DrawableAt {
-        android.graphics.drawable.Drawable get(int index);
+        android.graphics.drawable.Drawable get(int index) throws Exception;
     }
 
     /** Searchable grid of icons; tapping one renders it to a PNG and uses it as this app's icon. */
@@ -203,6 +248,10 @@ public final class AppEditActivity extends Activity {
 
         final java.util.List<Integer> shown = new java.util.ArrayList<>();
         final AppEditActivity self = this;
+        final android.os.Handler main = new android.os.Handler();
+        final java.util.concurrent.ExecutorService loader = java.util.concurrent.Executors.newFixedThreadPool(2);
+        final com.piko.launcher.util.LruCache<Integer, android.graphics.drawable.Drawable> loaded =
+                new com.piko.launcher.util.LruCache<>(80);
         android.widget.BaseAdapter adapter = new android.widget.BaseAdapter() {
             @Override public int getCount() { return shown.size(); }
             @Override public Object getItem(int p) { return shown.get(p); }
@@ -211,7 +260,19 @@ public final class AppEditActivity extends Activity {
                 ImageView iv = v instanceof ImageView ? (ImageView) v : new ImageView(self);
                 iv.setLayoutParams(new android.widget.AbsListView.LayoutParams(dp(48), dp(48)));
                 iv.setPadding(dp(4), dp(4), dp(4), dp(4));
-                iv.setImageDrawable(source.get(shown.get(p)));
+                Integer index = shown.get(p);
+                iv.setTag(index);
+                android.graphics.drawable.Drawable ready = loaded.get(index);
+                iv.setImageDrawable(ready);
+                if (ready == null && !loader.isShutdown()) loader.execute(() -> {
+                    if (!index.equals(iv.getTag())) return; // scrolled away in the meantime
+                    android.graphics.drawable.Drawable d = load(source, index);
+                    if (d == null) return;
+                    loaded.put(index, d);
+                    main.post(() -> {
+                        if (index.equals(iv.getTag())) iv.setImageDrawable(d);
+                    });
+                });
                 return iv;
             }
         };
@@ -232,11 +293,21 @@ public final class AppEditActivity extends Activity {
         });
         android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this).setView(box).create();
         grid.setOnItemClickListener((parent, view, position, id) -> {
-            android.graphics.drawable.Drawable d = source.get(shown.get(position));
+            android.graphics.drawable.Drawable d = load(source, shown.get(position));
             if (d != null) applyPickedDrawable(d);
             dialog.dismiss();
         });
+        dialog.setOnDismissListener(d -> loader.shutdownNow());
+        iconDialog = dialog;
         dialog.show();
+    }
+
+    private static android.graphics.drawable.Drawable load(DrawableAt source, int index) {
+        try {
+            return source.get(index);
+        } catch (Exception | OutOfMemoryError e) {
+            return null; // uninstalled meanwhile, or a broken icon
+        }
     }
 
     private void applyPickedDrawable(android.graphics.drawable.Drawable d) {
@@ -245,13 +316,16 @@ public final class AppEditActivity extends Activity {
         android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
         d.setBounds(0, 0, size, size);
         d.draw(canvas);
-        String path = saveBitmap(bmp);
+        useIcon(saveBitmap(bmp));
+    }
+
+    private void useIcon(String path) {
         if (path == null) {
             Toast.makeText(this, R.string.widget_add_failed, Toast.LENGTH_SHORT).show();
             return;
         }
         pendingIconPath = path;
-        IconCache.get(this).evict(null);
+        created.add(path);
         IconCache.get(this).load(new AppInfo(pkg, act, nameInput.getText().toString(), "", pendingIconPath), iconPreview, dp(72));
     }
 
@@ -274,33 +348,29 @@ public final class AppEditActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQ_PICK_ICON || resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        String path = copyIconToInternalStorage(data.getData());
-        if (path != null) {
-            pendingIconPath = path;
-            IconCache.get(this).evict(null);
-            IconCache.get(this).load(new AppInfo(pkg, act, nameInput.getText().toString(), "", pendingIconPath), iconPreview, dp(72));
-        } else {
-            Toast.makeText(this, R.string.widget_add_failed, Toast.LENGTH_SHORT).show();
-        }
+        Uri uri = data.getData();
+        new Thread(() -> {
+            String path = copyIconToInternalStorage(uri);
+            runOnUiThread(() -> {
+                if (!isFinishing()) useIcon(path);
+                else if (path != null) new File(path).delete();
+            });
+        }).start();
     }
 
     private String copyIconToInternalStorage(Uri source) {
+        // Icons are drawn far smaller than a photo; storing it whole would make every load decode it whole.
+        int max = dp(192);
+        Bitmap bitmap = Images.decode(getContentResolver(), source, max, max);
+        if (bitmap == null) return null;
         try {
-            ContentResolver resolver = getContentResolver();
-            Bitmap bitmap;
-            try (InputStream in = resolver.openInputStream(source)) {
-                bitmap = BitmapFactory.decodeStream(in);
+            float scale = max / (float) Math.max(bitmap.getWidth(), bitmap.getHeight());
+            if (scale < 1f) {
+                bitmap = Bitmap.createScaledBitmap(bitmap, Math.max(1, Math.round(bitmap.getWidth() * scale)),
+                        Math.max(1, Math.round(bitmap.getHeight() * scale)), true);
             }
-            if (bitmap == null) return null;
-
-            File dir = new File(getFilesDir(), "custom_icons");
-            if (!dir.exists()) dir.mkdirs();
-            File outFile = new File(dir, key.replace("/", "_") + ".png");
-            try (OutputStream out = new FileOutputStream(outFile)) {
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
-            }
-            return outFile.getAbsolutePath();
-        } catch (Exception e) {
+            return saveBitmap(bitmap);
+        } catch (OutOfMemoryError e) {
             return null;
         }
     }

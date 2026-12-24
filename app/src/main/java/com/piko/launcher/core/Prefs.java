@@ -146,10 +146,11 @@ public final class Prefs {
                 if (!com.piko.launcher.util.Compat.isEmpty(id)) ids.add(id);
             }
         }
-        for (WebSearchEngines.Engine e : allEngines()) ids.add(e.id); // append any new catalog entries
-        List<String> result = new ArrayList<>();
-        for (String id : ids) if (engineExists(id)) result.add(id);
-        return result;
+        List<String> known = new ArrayList<>();
+        for (WebSearchEngines.Engine e : allEngines()) known.add(e.id);
+        ids.addAll(known); // append any new catalog entries
+        ids.retainAll(known);
+        return new ArrayList<>(ids);
     }
 
     /** Subset of {@link #searchEngineOrder()} that the user left enabled, still in order. */
@@ -200,28 +201,32 @@ public final class Prefs {
 
     // ------------------------------------------------------- engine catalog
 
-    public List<WebSearchEngines.Engine> customEngines() {
-        List<WebSearchEngines.Engine> list = new ArrayList<>();
-        try {
-            JSONArray arr = new JSONArray(sp.getString(KEY_CUSTOM_ENGINES, "[]"));
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                list.add(new WebSearchEngines.Engine(o.getString("id"), o.getString("label"), o.getString("url")));
+    /** Parsed {@link #KEY_CUSTOM_ENGINES}, valid while the stored text equals {@code customRaw}. */
+    private String customRaw;
+    private List<WebSearchEngines.Engine> customParsed;
+
+    public synchronized List<WebSearchEngines.Engine> customEngines() {
+        String raw = sp.getString(KEY_CUSTOM_ENGINES, "[]");
+        if (!raw.equals(customRaw)) {
+            List<WebSearchEngines.Engine> list = new ArrayList<>();
+            try {
+                JSONArray arr = new JSONArray(raw);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.getJSONObject(i);
+                    list.add(new WebSearchEngines.Engine(o.getString("id"), o.getString("label"), o.getString("url")));
+                }
+            } catch (JSONException ignored) {
             }
-        } catch (JSONException ignored) {
+            customParsed = list;
+            customRaw = raw;
         }
-        return list;
+        return new ArrayList<>(customParsed);
     }
 
     public List<WebSearchEngines.Engine> allEngines() {
         List<WebSearchEngines.Engine> list = new ArrayList<>(WebSearchEngines.ALL);
         list.addAll(customEngines());
         return list;
-    }
-
-    private boolean engineExists(String id) {
-        for (WebSearchEngines.Engine e : allEngines()) if (e.id.equals(id)) return true;
-        return false;
     }
 
     public WebSearchEngines.Engine engineById(String id) {

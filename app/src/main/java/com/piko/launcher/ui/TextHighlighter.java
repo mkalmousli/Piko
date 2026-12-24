@@ -8,6 +8,7 @@ import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 
 import com.piko.launcher.R;
+import com.piko.launcher.core.SearchEngine;
 
 /** Bolds and tints every substring of a label that matches a (possibly multi-word) search query. */
 public final class TextHighlighter {
@@ -16,49 +17,46 @@ public final class TextHighlighter {
     }
 
     public static CharSequence highlight(android.content.Context context, String label, String rawQuery) {
-        if (label == null) label = "";
-        if (rawQuery == null || com.piko.launcher.util.Compat.isEmpty(rawQuery.trim())) return label;
+        if (label == null) return "";
+        if (rawQuery == null) return label;
 
-        SpannableString spannable = new SpannableString(label);
-        String labelLower = label.toLowerCase();
-        int color = context.getResources().getColor(R.color.piko_accent);
-
-        boolean any = false;
-        for (String word : rawQuery.trim().toLowerCase().split("\\s+")) {
-            if (com.piko.launcher.util.Compat.isEmpty(word)) continue;
-            int from = 0;
-            while (true) {
-                int idx = labelLower.indexOf(word, from);
-                if (idx < 0) break;
-                spannable.setSpan(new BackgroundColorSpan((color & 0xFFFFFF) | 0x33000000), idx, idx + word.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-                spannable.setSpan(new ForegroundColorSpan(color), idx, idx + word.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-                spannable.setSpan(new StyleSpan(Typeface.BOLD), idx, idx + word.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-                any = true;
-                from = idx + word.length();
+        // Same length as the label (unlike String.toLowerCase), so match positions fit the original text.
+        String folded = SearchEngine.fold(label);
+        String query = SearchEngine.fold(rawQuery);
+        SpannableString spannable = null;
+        int color = 0;
+        for (String word : SearchEngine.words(query)) {
+            for (int idx = folded.indexOf(word); idx >= 0; idx = folded.indexOf(word, idx + word.length())) {
+                if (spannable == null) {
+                    spannable = new SpannableString(label);
+                    color = context.getResources().getColor(R.color.piko_accent);
+                }
+                mark(spannable, idx, idx + word.length(), color);
             }
         }
-        if (!any) any = highlightDigits(spannable, labelLower, rawQuery, color);
-        return any ? spannable : label;
+        if (spannable != null) return spannable;
+        return SearchEngine.looksLikeNumber(query) ? highlightDigits(context, label, SearchEngine.digits(query)) : label;
     }
 
     /** Phone numbers: match the typed digits across spaces, dashes and brackets in the stored number. */
-    private static boolean highlightDigits(Spannable spannable, String label, String rawQuery, int color) {
-        String qd = rawQuery.replaceAll("[^0-9]", "");
-        if (qd.length() < 2 || !rawQuery.matches("[0-9+\\-\\s().]+")) return false;
-        StringBuilder digits = new StringBuilder();
-        java.util.ArrayList<Integer> pos = new java.util.ArrayList<>();
-        for (int i = 0; i < label.length(); i++) {
-            if (Character.isDigit(label.charAt(i))) {
-                digits.append(label.charAt(i));
-                pos.add(i);
-            }
+    private static CharSequence highlightDigits(android.content.Context context, String label, String digits) {
+        if (digits.length() < 2) return label;
+        int idx = SearchEngine.digits(label).indexOf(digits);
+        if (idx < 0) return label;
+        int start = -1, end = -1;
+        for (int i = 0, seen = 0; end < 0; i++) {
+            if (Character.digit(label.charAt(i), 10) < 0) continue;
+            if (seen == idx) start = i;
+            if (++seen == idx + digits.length()) end = i + 1;
         }
-        int idx = digits.indexOf(qd);
-        if (idx < 0) return false;
-        int start = pos.get(idx), end = pos.get(idx + qd.length() - 1) + 1;
-        spannable.setSpan(new BackgroundColorSpan((color & 0xFFFFFF) | 0x33000000), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-        spannable.setSpan(new ForegroundColorSpan(color), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-        spannable.setSpan(new StyleSpan(Typeface.BOLD), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-        return true;
+        SpannableString spannable = new SpannableString(label);
+        mark(spannable, start, end, context.getResources().getColor(R.color.piko_accent));
+        return spannable;
+    }
+
+    private static void mark(Spannable s, int start, int end, int color) {
+        s.setSpan(new BackgroundColorSpan((color & 0xFFFFFF) | 0x33000000), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        s.setSpan(new ForegroundColorSpan(color), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        s.setSpan(new StyleSpan(Typeface.BOLD), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
     }
 }

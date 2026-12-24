@@ -12,11 +12,4 @@
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>
         <item name="android:colorEdgeEffect">@color/piko_accent</item>
     </style>
-
-    <style name="Piko.Theme.Transparent" parent="Piko.Theme">
-        <item name="android:windowIsTranslucent">true</item>
-        <item name="android:windowBackground">@android:color/transparent</item>
-        <item name="android:colorBackgroundCacheHint">@null</item>
-        <item name="android:windowAnimationStyle">@null</item>
-    </style>
 </resources>

@@ -3,7 +3,6 @@ package com.piko.launcher.ui.home;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
@@ -57,6 +56,8 @@ public final class HomeGridLayout extends ViewGroup {
     private final int columns;
     private boolean freeform;
     private int[] actions;
+    private android.graphics.drawable.Drawable[] actionIcons;
+    private String[] actionLabels;
     private int activeAction;
     private final int rows;
     private Callbacks callbacks;
@@ -76,11 +77,16 @@ public final class HomeGridLayout extends ViewGroup {
     /** Grid that took over the drag after an edge page-turn; this grid keeps receiving the touch stream. */
     private HomeGridLayout proxy;
     private Drop dropTarget;
+    /** Cell the current dropTarget was resolved for; recomputed only when it changes or the page was re-laid out. */
+    private int dropCol, dropRow;
+    private boolean dropDirty;
     private boolean removeArmed, inRemoveZone;
     private boolean edgeArmed;
     /** After a page-turn the pager is still sliding, so edge readings are meaningless until it settles. */
     private long edgeBlockedUntil;
     private final RectF tmpRect = new RectF();
+    private final RectF frameRect = new RectF();
+    private final float density;
     private final int[] loc = new int[2];
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final String removeLabel;
@@ -105,10 +111,9 @@ public final class HomeGridLayout extends ViewGroup {
 
     public HomeGridLayout(Context context, int columns, int rows) {
         super(context);
-        this.columns = columns;
-        this.rows = rows;
-        if (android.os.Build.VERSION.SDK_INT >= 7) setChildrenDrawingOrderEnabled(true);
-        float density = context.getResources().getDisplayMetrics().density;
+        this.columns = Math.max(1, columns);
+        this.rows = Math.max(1, rows);
+        density = context.getResources().getDisplayMetrics().density;
         framePaint.setStyle(Paint.Style.STROKE);
         framePaint.setStrokeWidth(2 * density);
         framePaint.setColor(0xFF7C9CFF);
@@ -207,16 +212,16 @@ public final class HomeGridLayout extends ViewGroup {
     private RectF resizeRect() {
         GridLayoutParams lp = (GridLayoutParams) resizeView.getLayoutParams();
         int l = leftOf(lp), t = topOf(lp);
-        return new RectF(l, t, l + widthOf(lp), t + heightOf(lp));
+        frameRect.set(l, t, l + widthOf(lp), t + heightOf(lp));
+        return frameRect;
     }
 
     private float handleRadius() {
-        return Math.max(Math.min(cellW, cellH) * 0.4f, 24 * getResources().getDisplayMetrics().density);
+        return Math.max(Math.min(cellW, cellH) * 0.4f, 24 * density);
     }
 
     @Override
     protected void dispatchDraw(Canvas canvas) {
-        float density = getResources().getDisplayMetrics().density;
         if (draggingView != null && !freeform && dropTarget != null && dropTarget.valid) {
             tmpRect.set(dropTarget.col * cellW, dropTarget.row * cellH,
                     (dropTarget.col + spanOf(draggingView, true)) * cellW,
@@ -232,7 +237,7 @@ public final class HomeGridLayout extends ViewGroup {
         }
         super.dispatchDraw(canvas);
         if (draggingView != null) {
-            if (actions != null && actions.length > 0) drawActionBar(canvas, density);
+            if (actions != null && actions.length > 0) drawActionBar(canvas);
             if (edgeDirection != 0) {
                 float w = 20 * density;
                 fillPaint.setColor(0x557C9CFF);
@@ -247,14 +252,12 @@ public final class HomeGridLayout extends ViewGroup {
         canvas.drawRect(r, framePaint);
         fillPaint.setColor(0xFF7C9CFF);
         float hr = 7 * density;
-        float[] xs = {r.left, (r.left + r.right) / 2f, r.right};
-        float[] ys = {r.top, (r.top + r.bottom) / 2f, r.bottom};
         for (int i = 0; i < 3; i++) {
             for (int j = 0; j < 3; j++) {
                 if (i == 1 && j == 1) continue;
                 if ((i == 1 || j == 1) && (r.width() < 96 * density || r.height() < 96 * density)) continue;
-                float cx = Math.max(hr, Math.min(getWidth() - hr, xs[i]));
-                float cy = Math.max(hr, Math.min(getHeight() - hr, ys[j]));
+                float cx = Math.max(hr, Math.min(getWidth() - hr, r.left + r.width() * i / 2f));
+                float cy = Math.max(hr, Math.min(getHeight() - hr, r.top + r.height() * j / 2f));
                 canvas.drawCircle(cx, cy, (i == 1 || j == 1) ? hr * 0.7f : hr, fillPaint);
             }
         }
@@ -285,8 +288,22 @@ public final class HomeGridLayout extends ViewGroup {
         return getResources().getString(res);
     }
 
+    /** Resolves the bar's icons and labels once per drag instead of for every frame. */
+    private void loadActions(View child) {
+        actions = callbacks != null ? callbacks.actionsFor(child) : null;
+        int n = actions == null ? 0 : actions.length;
+        actionIcons = new android.graphics.drawable.Drawable[n];
+        actionLabels = new String[n];
+        for (int i = 0; i < n; i++) {
+            android.graphics.drawable.Drawable ic = com.piko.launcher.util.Compat.drawable(getResources(), actionIcon(actions[i]));
+            // The bar fades its icons; without mutate() every other use of the same resource would fade too.
+            actionIcons[i] = android.os.Build.VERSION.SDK_INT >= 3 ? ic.mutate() : ic;
+            actionLabels[i] = actionLabel(actions[i]);
+        }
+    }
+
     /** Tiles across the top: faint until the finger has left the strip once, then lit under the finger. */
-    private void drawActionBar(Canvas canvas, float density) {
+    private void drawActionBar(Canvas canvas) {
         float h = removeZoneHeight();
         int n = actions.length;
         float tileW = getWidth() / (float) n;
@@ -300,13 +317,13 @@ public final class HomeGridLayout extends ViewGroup {
                 canvas.drawRoundRect(tmpRect, 12 * density, 12 * density, fillPaint);
             }
             textPaint.setAlpha(removeArmed ? 255 : 120);
-            android.graphics.drawable.Drawable ic = com.piko.launcher.util.Compat.drawable(getResources(), actionIcon(actions[i]));
+            android.graphics.drawable.Drawable ic = actionIcons[i];
             int cx = (int) (i * tileW + tileW / 2f), cy = (int) (h / 2f - 4 * density), r = (int) (10 * density);
             ic.setBounds(cx - r, cy - r, cx + r, cy + r);
             ic.setAlpha(removeArmed ? 255 : 120);
             ic.draw(canvas);
             textPaint.setTextSize(10.5f * density);
-            canvas.drawText(actionLabel(actions[i]), i * tileW + tileW / 2f, h - 10 * density, textPaint);
+            canvas.drawText(actionLabels[i], i * tileW + tileW / 2f, h - 10 * density, textPaint);
         }
         textPaint.setAlpha(255);
         textPaint.setTextSize(11 * density);
@@ -319,7 +336,7 @@ public final class HomeGridLayout extends ViewGroup {
     }
 
     private float removeZoneHeight() {
-        return 64 * getResources().getDisplayMetrics().density;
+        return 64 * density;
     }
 
     private static final int EDGE_L = 1, EDGE_T = 2, EDGE_R = 4, EDGE_B = 8;
@@ -334,7 +351,7 @@ public final class HomeGridLayout extends ViewGroup {
     }
 
     private int edgesAt(RectF r, float x, float y) {
-        float d = getResources().getDisplayMetrics().density;
+        float d = density;
         float bx = Math.min(28 * d, r.width() / 3f), by = Math.min(28 * d, r.height() / 3f);
         float out = 20 * d;
         if (x < r.left - out || x > r.right + out || y < r.top - out || y > r.bottom + out) return -1;
@@ -366,7 +383,8 @@ public final class HomeGridLayout extends ViewGroup {
             }
             case MotionEvent.ACTION_MOVE: {
                 if (!resizeHandleDown) return true;
-                float d = getResources().getDisplayMetrics().density;
+                if (cellW == 0 || cellH == 0) return true;
+                float d = density;
                 float minPx = Math.max(32 * d, Math.min(cellW, cellH) * 0.5f);
                 float dx = ev.getX() - resizeDownX, dy = ev.getY() - resizeDownY;
                 float l = resizeStart.left, t = resizeStart.top, r = resizeStart.right, b = resizeStart.bottom;
@@ -398,10 +416,13 @@ public final class HomeGridLayout extends ViewGroup {
                         return true;
                     }
                 }
-                requestLayout();
+                placeChild(resizeView);
                 invalidate();
                 return true;
             }
+            case MotionEvent.ACTION_POINTER_UP:
+                if (!firstFingerUp(ev)) return true;
+                // fall through: the resizing finger is gone
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 if (resizeHandleDown && callbacks != null) callbacks.onItemResized(resizeView);
@@ -411,11 +432,24 @@ public final class HomeGridLayout extends ViewGroup {
         return true;
     }
 
+    /** Measures and lays out one child from its params, without a layout pass over the whole window. */
+    private void placeChild(View child) {
+        GridLayoutParams lp = (GridLayoutParams) child.getLayoutParams();
+        int left = leftOf(lp), top = topOf(lp), w = widthOf(lp), h = heightOf(lp);
+        child.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
+        child.layout(left, top, left + w, top + h);
+    }
+
+    /** Drags and resizes follow pointer 0; once it lifts, index 0 would silently mean another finger. */
+    private static boolean firstFingerUp(MotionEvent ev) {
+        return ((ev.getAction() >> 8) & 0xff) == 0;
+    }
+
     private Runnable edgeDwell;
     private int edgeDirection;
 
     private void updateEdgeDwell(float x) {
-        float zone = 36 * getResources().getDisplayMetrics().density;
+        float zone = 36 * density;
         int raw = x < zone ? -1 : (x > getWidth() - zone ? 1 : 0);
         if (raw == 0 && android.os.SystemClock.uptimeMillis() > edgeBlockedUntil) edgeArmed = true;
         final int dir = edgeArmed ? raw : 0;
@@ -432,6 +466,7 @@ public final class HomeGridLayout extends ViewGroup {
             edgeDirection = 0;
             if (next == null) {
                 edgeArmed = false;
+                invalidate();
                 return;
             }
             com.piko.launcher.util.Compat.haptic(this, android.view.HapticFeedbackConstants.CLOCK_TICK);
@@ -454,8 +489,7 @@ public final class HomeGridLayout extends ViewGroup {
     private View childAt(float x, float y) {
         for (int i = getChildCount() - 1; i >= 0; i--) {
             View child = getChildAt(i);
-            Rect r = new Rect(child.getLeft(), child.getTop(), child.getRight(), child.getBottom());
-            if (r.contains((int) x, (int) y)) return child;
+            if (x >= child.getLeft() && x < child.getRight() && y >= child.getTop() && y < child.getBottom()) return child;
         }
         return null;
     }
@@ -466,11 +500,12 @@ public final class HomeGridLayout extends ViewGroup {
     }
 
     private void scheduleLongPress(float x, float y) {
-        if (!longPressEnabled) return;
+        cancelPendingLongPress();
         downX = x;
         downY = y;
-        longPressArmed = true;
         longPressFired = false;
+        if (!longPressEnabled) return;
+        longPressArmed = true;
         pendingLongPress = () -> {
             if (!longPressArmed) return;
             longPressFired = true;
@@ -504,8 +539,8 @@ public final class HomeGridLayout extends ViewGroup {
         com.piko.launcher.util.Compat.haptic(this, android.view.HapticFeedbackConstants.LONG_PRESS);
         if (child == null) {
             if (callbacks != null && cellW > 0 && cellH > 0) {
-                int col = Math.min(columns - 1, (int) (x / cellW));
-                int row = Math.min(rows - 1, (int) (y / cellH));
+                int col = Math.max(0, Math.min(columns - 1, (int) (x / cellW)));
+                int row = Math.max(0, Math.min(rows - 1, (int) (y / cellH)));
                 callbacks.onEmptyCellLongPress(col, row);
             }
             return;
@@ -519,11 +554,12 @@ public final class HomeGridLayout extends ViewGroup {
         removeArmed = false;
         inRemoveZone = false;
         activeAction = 0;
-        actions = callbacks != null ? callbacks.actionsFor(child) : null;
+        loadActions(child);
         edgeArmed = false;
         lift(child);
         child.bringToFront();
         if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+        dropTarget = null;
         dropTarget = resolveDrop(child);
         startTick();
         invalidate();
@@ -532,7 +568,7 @@ public final class HomeGridLayout extends ViewGroup {
     /** Picks the dragged view up: scaled, slightly see-through and tilted toward the viewer. */
     private void lift(View v) {
         com.piko.launcher.util.Compat.animate(v).cancel();
-        com.piko.launcher.util.Compat.setCameraDistance(v, 9000 * getResources().getDisplayMetrics().density);
+        com.piko.launcher.util.Compat.setCameraDistance(v, 9000 * density);
         com.piko.launcher.util.Compat.animate(v).scaleX(1.15f).scaleY(1.15f).alpha(0.92f).rotationX(-6f).setDuration(120).start();
     }
 
@@ -553,7 +589,7 @@ public final class HomeGridLayout extends ViewGroup {
         removeArmed = false;
         inRemoveZone = false;
         activeAction = 0;
-        actions = callbacks != null ? callbacks.actionsFor(child) : null;
+        loadActions(child);
         edgeArmed = false;
         edgeBlockedUntil = android.os.SystemClock.uptimeMillis() + 700;
         lift(child);
@@ -577,20 +613,32 @@ public final class HomeGridLayout extends ViewGroup {
                 }
                 toLocal(lastRawX, lastRawY, tmpLocal);
                 positionDragged(tmpLocal[0], tmpLocal[1]);
-                com.piko.launcher.util.Compat.post(HomeGridLayout.this, this);
+                postTick();
             }
         };
-        com.piko.launcher.util.Compat.post(this, tick);
+        postTick();
+    }
+
+    private void postTick() {
+        // Before postOnAnimation a plain post would spin the UI thread instead of running once per frame.
+        if (android.os.Build.VERSION.SDK_INT >= 16) postOnAnimation(tick);
+        else postDelayed(tick, 16);
     }
 
     private void positionDragged(float x, float y) {
         View v = draggingView;
-        if (v == null) return;
+        // A page created during the drag has no size until its first layout.
+        if (v == null || cellW == 0 || cellH == 0) return;
         GridLayoutParams lp = (GridLayoutParams) v.getLayoutParams();
         int w = widthOf(lp), h = heightOf(lp);
         int left = (int) (x - dragOffsetX), top = (int) (y - dragOffsetY);
-        if (v.getLeft() != left || v.getTop() != top) {
+        if (v.getWidth() != w || v.getHeight() != h || v.isLayoutRequested()) {
+            v.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
             v.layout(left, top, left + w, top + h);
+        } else if (v.getLeft() != left || v.getTop() != top) {
+            v.offsetLeftAndRight(left - v.getLeft());
+            v.offsetTopAndBottom(top - v.getTop());
+            if (android.os.Build.VERSION.SDK_INT < 11) invalidate();
         }
         if (!dragMoved) {
             float dx = x - dragStartX, dy = y - dragStartY;
@@ -621,10 +669,14 @@ public final class HomeGridLayout extends ViewGroup {
     /** Where the dragged view would land if released now: its cell, a swap with the occupant, or the nearest free spot. */
     private Drop resolveDrop(View dragged) {
         GridLayoutParams lp = (GridLayoutParams) dragged.getLayoutParams();
-        Drop d = new Drop();
-        if (cellW == 0 || cellH == 0) return d;
+        if (cellW == 0 || cellH == 0) return new Drop();
         int col = Math.max(0, Math.min(columns - lp.colSpan, Math.round(dragged.getLeft() / (float) cellW)));
         int row = Math.max(0, Math.min(rows - lp.rowSpan, Math.round(dragged.getTop() / (float) cellH)));
+        if (!dropDirty && dropTarget != null && col == dropCol && row == dropRow) return dropTarget;
+        dropDirty = false;
+        dropCol = col;
+        dropRow = row;
+        Drop d = new Drop();
         d.col = col;
         d.row = row;
         if (isAreaFree(col, row, lp.colSpan, lp.rowSpan, dragged)) {
@@ -697,7 +749,7 @@ public final class HomeGridLayout extends ViewGroup {
         int fromLeft = v.getLeft(), fromTop = v.getTop();
         GridLayoutParams lp = (GridLayoutParams) v.getLayoutParams();
 
-        if (cancelled) {
+        if (cancelled || cellW == 0 || cellH == 0) {
             settleInto(v, fromLeft, fromTop);
             return;
         }
@@ -719,10 +771,10 @@ public final class HomeGridLayout extends ViewGroup {
         }
         if (freeform) {
             int vw = widthOf(lp), vh = heightOf(lp);
-            int left = Math.max(0, Math.min(getWidth() - vw, fromLeft));
-            int top = Math.max(0, Math.min(getHeight() - vh, fromTop));
-            lp.fx = left / (float) getWidth();
-            lp.fy = top / (float) getHeight();
+            int left = Math.max(0, Math.min(getMeasuredWidth() - vw, fromLeft));
+            int top = Math.max(0, Math.min(getMeasuredHeight() - vh, fromTop));
+            lp.fx = left / (float) getMeasuredWidth();
+            lp.fy = top / (float) getMeasuredHeight();
             lp.col = Math.max(0, Math.min(columns - lp.colSpan, Math.round(left / (float) cellW)));
             lp.row = Math.max(0, Math.min(rows - lp.rowSpan, Math.round(top / (float) cellH)));
             if (callbacks != null) callbacks.onItemMoved(v, lp.col, lp.row);
@@ -758,10 +810,15 @@ public final class HomeGridLayout extends ViewGroup {
         lastRawY = ev.getRawY();
         switch (com.piko.launcher.util.Compat.actionMasked(ev)) {
             case MotionEvent.ACTION_MOVE:
+                // The per-frame tick applies the position; several touch events can arrive within one frame.
+                break;
+            case MotionEvent.ACTION_POINTER_UP:
+                if (!firstFingerUp(ev)) break;
+                // fall through: the dragging finger is gone
+            case MotionEvent.ACTION_UP:
+                if (draggingView == null) break;
                 toLocal(lastRawX, lastRawY, tmpLocal);
                 positionDragged(tmpLocal[0], tmpLocal[1]);
-                break;
-            case MotionEvent.ACTION_UP:
                 finishDrag(false);
                 break;
             case MotionEvent.ACTION_CANCEL:
@@ -770,22 +827,62 @@ public final class HomeGridLayout extends ViewGroup {
         }
     }
 
+    /** Feeds the drag in progress, which after a page-turn lives in the neighbouring grid. */
+    private void forwardDrag(MotionEvent ev) {
+        if (proxy == null) {
+            dragEvent(ev);
+            return;
+        }
+        proxy.dragEvent(ev);
+        if (proxy.draggingView == null) proxy = null;
+    }
+
+    private void abortDrag() {
+        if (proxy != null) proxy.finishDrag(true);
+        proxy = null;
+        if (draggingView != null) finishDrag(true);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        cancelPendingLongPress();
+        abortDrag();
+    }
+
+    @Override
+    public void requestDisallowInterceptTouchEvent(boolean disallow) {
+        // A scrolling widget keeps the rest of the gesture, so this grid would never see it end.
+        if (disallow) cancelPendingLongPress();
+        super.requestDisallowInterceptTouchEvent(disallow);
+    }
+
     @Override
     public boolean onInterceptTouchEvent(MotionEvent ev) {
         if (resizeView != null) return true;
-        switch (com.piko.launcher.util.Compat.actionMasked(ev)) {
+        int action = com.piko.launcher.util.Compat.actionMasked(ev);
+        if (action == MotionEvent.ACTION_DOWN) abortDrag();
+        if (draggingView != null || proxy != null) {
+            // Without a move since the long press, this may be the release itself: it is not sent to onTouchEvent.
+            forwardDrag(ev);
+            return true;
+        }
+        lastRawX = ev.getRawX();
+        lastRawY = ev.getRawY();
+        switch (action) {
             case MotionEvent.ACTION_DOWN:
                 scheduleLongPress(ev.getX(), ev.getY());
                 break;
             case MotionEvent.ACTION_MOVE:
                 trackLongPressDrift(ev);
                 break;
+            case MotionEvent.ACTION_POINTER_DOWN:
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
-                if (!longPressFired) cancelPendingLongPress();
+                cancelPendingLongPress();
                 break;
         }
-        return draggingView != null || proxy != null;
+        return false;
     }
 
     private void trackLongPressDrift(MotionEvent ev) {
@@ -801,19 +898,18 @@ public final class HomeGridLayout extends ViewGroup {
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
         if (resizeView != null) return handleResizeTouch(ev);
-        if (proxy != null) {
-            proxy.dragEvent(ev);
-            int a = com.piko.launcher.util.Compat.actionMasked(ev);
-            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) proxy = null;
+        if (proxy != null || draggingView != null) {
+            forwardDrag(ev);
             return true;
         }
-        if (draggingView != null) {
-            dragEvent(ev);
-            return true;
-        }
+        lastRawX = ev.getRawX();
+        lastRawY = ev.getRawY();
         switch (com.piko.launcher.util.Compat.actionMasked(ev)) {
             case MotionEvent.ACTION_MOVE:
                 trackLongPressDrift(ev);
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                cancelPendingLongPress();
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL: {
@@ -839,6 +935,7 @@ public final class HomeGridLayout extends ViewGroup {
         setMeasuredDimension(width, height);
 
         int childCount = getChildCount();
+        for (int i = 0; i < childCount; i++) fitInside(getChildAt(i));
         for (int i = 0; i < childCount; i++) {
             View child = getChildAt(i);
             GridLayoutParams lp = (GridLayoutParams) child.getLayoutParams();
@@ -848,8 +945,36 @@ public final class HomeGridLayout extends ViewGroup {
         }
     }
 
+    /**
+     * Items saved for a bigger grid would lie outside this one, out of reach. Shows them in the nearest free
+     * cells; the saved position is left alone, so going back to the bigger grid restores it.
+     */
+    private void fitInside(View child) {
+        GridLayoutParams lp = (GridLayoutParams) child.getLayoutParams();
+        if (lp.col >= 0 && lp.row >= 0 && lp.colSpan > 0 && lp.rowSpan > 0
+                && lp.col + lp.colSpan <= columns && lp.row + lp.rowSpan <= rows) return;
+        lp.colSpan = Math.max(1, Math.min(columns, lp.colSpan));
+        lp.rowSpan = Math.max(1, Math.min(rows, lp.rowSpan));
+        int col = Math.max(0, Math.min(columns - lp.colSpan, lp.col));
+        int row = Math.max(0, Math.min(rows - lp.rowSpan, lp.row));
+        int best = Integer.MAX_VALUE;
+        lp.col = col;
+        lp.row = row;
+        for (int r = 0; r <= rows - lp.rowSpan; r++) {
+            for (int c = 0; c <= columns - lp.colSpan; c++) {
+                int dist = (c - col) * (c - col) + (r - row) * (r - row);
+                if (dist < best && isAreaFree(c, r, lp.colSpan, lp.rowSpan, child)) {
+                    best = dist;
+                    lp.col = c;
+                    lp.row = r;
+                }
+            }
+        }
+    }
+
     @Override
     protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        dropDirty = true;
         int childCount = getChildCount();
         for (int i = 0; i < childCount; i++) {
             View child = getChildAt(i);

@@ -18,19 +18,36 @@ import com.piko.launcher.util.PermissionUtil;
 public final class PermissionsActivity extends Activity {
 
     private static final int REQ = 601;
+    /** Refusals that come back faster than this were answered by the system without showing a dialog. */
+    private static final long NO_DIALOG_MS = 400;
     private SettingsUi ui;
+    private boolean contactsGranted;
+    private long requestedAt;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         ui = new SettingsUi(this, "Permissions");
-        render();
+        contactsGranted = PermissionUtil.has(this, Manifest.permission.READ_CONTACTS);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (ui != null) render();
+        loadContactsIfJustGranted();
+        render();
+    }
+
+    /** Covers both the permission dialog and a change made in the system settings. */
+    private void loadContactsIfJustGranted() {
+        boolean now = PermissionUtil.has(this, Manifest.permission.READ_CONTACTS);
+        if (now && !contactsGranted) ContactIndexer.get(this).loadAsync();
+        contactsGranted = now;
+    }
+
+    private void openAppSettings() {
+        SettingsUi.open(this, new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", getPackageName(), null)));
     }
 
     private void render() {
@@ -43,8 +60,7 @@ public final class PermissionsActivity extends Activity {
                 "Call straight away from a result instead of opening the dialer (needs “direct call” on).");
         TextView settings = ui.text("Open system app settings  ›", 15, R.color.piko_accent);
         settings.setPadding(0, ui.dp(24), 0, ui.dp(12));
-        settings.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.fromParts("package", getPackageName(), null))));
+        settings.setOnClickListener(v -> openAppSettings());
         ui.root.addView(settings);
     }
 
@@ -59,10 +75,10 @@ public final class PermissionsActivity extends Activity {
         action.setPadding(0, ui.dp(8), 0, ui.dp(8));
         action.setOnClickListener((View v) -> {
             if (granted) {
-                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.fromParts("package", getPackageName(), null)));
-            } else {
-                if (android.os.Build.VERSION.SDK_INT >= 23) requestPermissions(new String[]{permission}, REQ);
+                openAppSettings();
+            } else if (android.os.Build.VERSION.SDK_INT >= 23) {
+                requestedAt = android.os.SystemClock.uptimeMillis();
+                requestPermissions(new String[]{permission}, REQ);
             }
         });
         row.addView(action);
@@ -72,7 +88,14 @@ public final class PermissionsActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
-        if (PermissionUtil.has(this, Manifest.permission.READ_CONTACTS)) ContactIndexer.get(this).loadAsync();
+        loadContactsIfJustGranted();
         render();
+        // Once refused for good, Android ignores requests silently; only the system settings can undo that.
+        if (android.os.Build.VERSION.SDK_INT >= 23 && permissions.length > 0
+                && !PermissionUtil.has(this, permissions[0])
+                && !shouldShowRequestPermissionRationale(permissions[0])
+                && android.os.SystemClock.uptimeMillis() - requestedAt < NO_DIALOG_MS) {
+            openAppSettings();
+        }
     }
 }

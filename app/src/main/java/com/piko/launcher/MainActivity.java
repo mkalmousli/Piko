@@ -66,7 +66,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
 
     private static final int REQ_PICK_WIDGET_PROVIDER = 771;
     private static final int REQ_PICK_SHORTCUT_ICON = 772;
-    private static final int REQ_BIND_WIDGET = 772;
+    private static final int REQ_BIND_WIDGET = 774;
     private static final int REQ_CONFIGURE_WIDGET = 773;
 
     private Prefs prefs;
@@ -100,6 +100,10 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     private int pendingWidgetPage, pendingWidgetCol, pendingWidgetRow, pendingWidgetId = -1;
     private String pendingDirectCallNumber;
     private int builtLayoutRevision;
+    private boolean destroyed;
+    private final List<AlertDialog> dialogs = new ArrayList<>();
+    /** Pages whose items are not inflated yet: only the visible one is built before the first frame. */
+    private final List<HomeGridLayout> unpopulated = new ArrayList<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -114,24 +118,79 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         com.piko.launcher.core.Background.apply(this, findViewById(R.id.root), Prefs.get(this));
         builtLayoutRevision = prefs.layoutRevision();
         buildPages();
+        if (savedInstanceState != null) restorePending(savedInstanceState);
 
         AppIndexer.get(this).addListener(this);
         ContactIndexer.get(this).addListener(this);
         ensureContactsSearchable();
     }
 
+    @Override
+    protected void onDestroy() {
+        destroyed = true;
+        AppIndexer.get(this).removeListener(this);
+        ContactIndexer.get(this).removeListener(this);
+        closeDialogs(false);
+        Popup.dismissLast();
+        super.onDestroy();
+    }
+
+    /** What a pending widget, icon or call request needs if the process dies while the other screen is open. */
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt("widgetId", pendingWidgetId);
+        out.putInt("widgetPage", pendingWidgetPage);
+        out.putInt("widgetCol", pendingWidgetCol);
+        out.putInt("widgetRow", pendingWidgetRow);
+        out.putBoolean("widgetChoose", pendingWidgetChoose);
+        out.putInt("editingShortcut", editingShortcut == null ? -1 : homeItems.indexOf(editingShortcut));
+        out.putString("callNumber", pendingDirectCallNumber);
+    }
+
+    private void restorePending(Bundle in) {
+        pendingWidgetId = in.getInt("widgetId", -1);
+        pendingWidgetPage = in.getInt("widgetPage", 0);
+        pendingWidgetCol = in.getInt("widgetCol", 0);
+        pendingWidgetRow = in.getInt("widgetRow", 0);
+        pendingWidgetChoose = in.getBoolean("widgetChoose", false);
+        int edited = in.getInt("editingShortcut", -1);
+        if (edited >= 0 && edited < homeItems.size() && homeItems.get(edited).type == HomeItem.TYPE_SHORTCUT) {
+            editingShortcut = homeItems.get(edited);
+        }
+        pendingDirectCallNumber = in.getString("callNumber");
+    }
+
+    /** Remembers an open dialog so Home and onDestroy can close it. */
+    private void track(AlertDialog dialog) {
+        for (int i = dialogs.size() - 1; i >= 0; i--) if (!dialogs.get(i).isShowing()) dialogs.remove(i);
+        dialogs.add(dialog);
+    }
+
+    private void closeDialogs(boolean cancel) {
+        List<AlertDialog> open = new ArrayList<>(dialogs);
+        dialogs.clear();
+        for (AlertDialog d : open) {
+            if (!d.isShowing()) continue;
+            if (cancel) d.cancel();
+            else d.dismiss();
+        }
+    }
+
     /** Contacts show up in search automatically once permission is granted; ask exactly once. */
     private void ensureContactsSearchable() {
         if (PermissionUtil.has(this, android.Manifest.permission.READ_CONTACTS)) {
-            ContactIndexer.get(this).loadAsync();
-        } else if (!prefs.contactsPermissionAsked()) {
+            // The index outlives this activity and follows contact changes itself; don't requery on every recreate.
+            if (com.piko.launcher.util.Compat.isEmpty(ContactIndexer.get(this).snapshot())) ContactIndexer.get(this).loadAsync();
+        } else if (prefs.isFirstRunDone() && !prefs.contactsPermissionAsked()) {
+            // Not during first-run setup: finishing it recreates this activity and would swallow the question.
             prefs.setContactsPermissionAsked(true);
-            new AlertDialog.Builder(this)
+            track(new AlertDialog.Builder(this)
                     .setTitle("Search your contacts?")
                     .setMessage("Piko can show contacts in search and let you call or message them. Contacts stay on your device. You can change this later in Settings › Permissions.")
                     .setPositiveButton("Allow", (d, w) -> PermissionUtil.requestContacts(this))
                     .setNegativeButton("Not now", null)
-                    .show();
+                    .show());
         }
     }
 
@@ -155,19 +214,51 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             gridPages.add(grid);
             pager.addView(grid);
         }
+        int home = defaultIndex();
+        for (int i = 0; i < pageCount; i++) {
+            if (i == home) populateGridPage(gridPages.get(i), i);
+            else unpopulated.add(gridPages.get(i));
+        }
+        // Set before the first layout, so the first frame already shows the default page.
+        pager.setCurrentItem(home, false);
 
         buildPageIndicator(pageCount);
+        updatePageIndicator(pager.getCurrentItem());
         pager.setOnPageChangeListener(index -> {
             updatePageIndicator(index);
             updateOverviewTitle();
         });
-        buildOverviewBar();
-        final View rootView = findViewById(R.id.root);
+        rootView = findViewById(R.id.root);
+        bottomGroup = findViewById(R.id.bottom_group);
         rootView.getViewTreeObserver().addOnGlobalLayoutListener(this::syncKeyboardLayout);
+        if (unpopulated.size() > 0) {
+            pager.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+                @Override
+                public boolean onPreDraw() {
+                    pager.getViewTreeObserver().removeOnPreDrawListener(this);
+                    pager.post(MainActivity.this::populateNextPage);
+                    return true;
+                }
+            });
+        }
 
-        pager.post(() -> pager.setCurrentItem(defaultIndex(), false));
         if (!prefs.isFirstRunDone()) startActivity(new Intent(this, com.piko.launcher.ui.settings.SetupActivity.class));
-        pager.post(this::updateIndicatorInitial);
+    }
+
+    /** One page per message, so typing right after start stays responsive. */
+    private void populateNextPage() {
+        if (destroyed || unpopulated.size() == 0) return;
+        HomeGridLayout grid = unpopulated.remove(0);
+        populateGridPage(grid, gridPages.indexOf(grid));
+        if (unpopulated.size() > 0) pager.post(this::populateNextPage);
+    }
+
+    /** Anything that looks at or edits the children of a page needs all of them to be there. */
+    private void finishPopulating() {
+        while (unpopulated.size() > 0) {
+            HomeGridLayout grid = unpopulated.remove(0);
+            populateGridPage(grid, gridPages.indexOf(grid));
+        }
     }
 
     private View buildSearchPage() {
@@ -218,7 +309,9 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
 
             @Override
             public void onTextChanged(CharSequence s, int start, int before, int count) {
-                filterAndShow(s.toString());
+                // Keyboards re-commit unchanged text while composing.
+                String query = s.toString();
+                if (!query.equals(lastQuery)) filterAndShow(query);
             }
 
             @Override
@@ -315,6 +408,8 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
 
     /** Enter/search-action activates the top-ranked match — the one rendered nearest the search bar. */
     private void activateBestResult() {
+        String query = searchInput.getText().toString();
+        if (!query.equals(lastQuery)) filterAndShow(query);
         if (com.piko.launcher.util.Compat.isEmpty(currentResults)) return;
         int sel = searchAdapter.getSelected();
         SearchResult best = sel >= 0 && sel < searchAdapter.getCount() ? searchAdapter.getResultAt(sel) : currentResults.get(0);
@@ -329,6 +424,8 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             IntentUtil.webSearch(this, primaryEngine(), best.text);
         }
         else if (best.type == SearchResult.TYPE_CALC && best.value != null) copyCalc(best);
+        // Nothing but the web engines matched: use the first one (unless the apps simply aren't loaded yet).
+        else if (best.type == SearchResult.TYPE_CHIPS && best.groupKey == null && AppIndexer.get(this).isLoaded()) best.chips.get(0).run.run();
     }
 
     private void copyCalc(SearchResult r) {
@@ -447,7 +544,6 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
                 showHomeItemMenu(grid, child);
             }
         });
-        populateGridPage(grid, pageId);
         return grid;
     }
 
@@ -490,6 +586,8 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         }
     }
 
+    private View rootView, bottomGroup;
+    private int syncedHeight = -1, syncedBottom = -1;
     private int maxRootHeight;
     private boolean keyboardUp;
 
@@ -497,6 +595,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         maxRootHeight = 0;
+        syncedHeight = -1;
         if (searchAdapter != null) searchAdapter.setShowSelection(keyboardUp || hasHardwareKeyboard());
     }
 
@@ -511,10 +610,11 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
      * stops above the bottom group, so nothing on the pages is squeezed or re-laid out.
      */
     private void syncKeyboardLayout() {
-        View root = findViewById(R.id.root);
-        View bottom = findViewById(R.id.bottom_group);
+        View root = rootView;
+        View bottom = bottomGroup;
         int h = root.getHeight();
-        if (h <= 0 || bottom == null) return;
+        // Runs after every layout pass of the window, and everything below depends on these two heights.
+        if (h <= 0 || (h == syncedHeight && bottom.getHeight() == syncedBottom)) return;
         maxRootHeight = Math.max(maxRootHeight, h);
         int full = maxRootHeight;
         android.view.WindowInsets wi = android.os.Build.VERSION.SDK_INT >= 23 ? root.getRootWindowInsets() : null;
@@ -524,6 +624,10 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             int[] loc = new int[2];
             root.getLocationOnScreen(loc);
             full = Math.max(full, real.y - loc[1] - wi.getStableInsetBottom());
+        }
+        if (wi != null || android.os.Build.VERSION.SDK_INT < 23) {
+            syncedHeight = h;
+            syncedBottom = bottom.getHeight();
         }
         ViewGroup.LayoutParams plp = pagerRoot.getLayoutParams();
         if (plp.height != full) {
@@ -569,10 +673,6 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         }
     }
 
-    private void updateIndicatorInitial() {
-        updatePageIndicator(pager.getCurrentItem());
-    }
-
     private void updatePageIndicator(int index) {
         int home = defaultIndex();
         for (int i = 0; i < pageIndicator.getChildCount(); i++) {
@@ -594,95 +694,158 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
 
     private String lastQuery = "";
 
+    /** Apps or contacts changed: only matters while a query is on screen. */
+    private void refreshSearch() {
+        String query = searchInput.getText().toString();
+        if (!com.piko.launcher.util.Compat.isEmpty(query)) filterAndShow(query);
+    }
+
+    /** The engines shown as chips; reading them parses JSON, so they are kept until the next resume. */
+    private List<com.piko.launcher.core.WebSearchEngines.Engine> webEngines;
+
+    private List<com.piko.launcher.core.WebSearchEngines.Engine> webEngines() {
+        if (webEngines == null) {
+            webEngines = new ArrayList<>();
+            for (String id : prefs.enabledSearchEngines()) webEngines.add(prefs.engineById(id));
+        }
+        return webEngines;
+    }
+
+    private String conversionQuery, conversionValue;
+    private boolean conversionFailed;
+
+    /** The currency row for this query; the rate is looked up once however often the list is rebuilt. */
+    private SearchResult conversionRow(String query) {
+        if (!query.equals(conversionQuery)) {
+            conversionQuery = query;
+            conversionValue = null;
+            conversionFailed = false;
+            com.piko.launcher.core.CurrencyConverter.convertAsync(query, new com.piko.launcher.core.CurrencyConverter.Callback() {
+                @Override
+                public void onResult(String forQuery, double convertedValue, String toCurrency) {
+                    if (destroyed || !forQuery.equals(conversionQuery)) return;
+                    conversionValue = com.piko.launcher.core.MathEval.format(convertedValue) + " " + toCurrency;
+                    for (SearchResult r : currentResults) {
+                        if (r.type == SearchResult.TYPE_CALC && r.value == null && forQuery.equals(r.text)) r.value = conversionValue;
+                    }
+                    searchAdapter.notifyDataSetChanged();
+                }
+
+                @Override
+                public void onFailure(String forQuery) {
+                    if (destroyed || !forQuery.equals(conversionQuery)) return;
+                    conversionFailed = true;
+                    refreshSearch();
+                }
+            });
+        }
+        if (!conversionFailed) return SearchResult.forCalc(query, conversionValue);
+        return SearchResult.forAction(null, query, "No exchange rate available. Tap to retry.", () -> {
+            conversionQuery = null;
+            refreshSearch();
+        }).withIcon(R.drawable.ic_calc);
+    }
+
+    private static boolean isDigit(char c) {
+        return c >= '0' && c <= '9';
+    }
+
+    /** An optional +, a digit, then only digits, spaces and - ( ) . with at least three digits in total. */
+    private static boolean looksLikePhoneNumber(String s) {
+        int digits = 0;
+        int start = s.startsWith("+") ? 1 : 0;
+        for (int i = start; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (isDigit(c)) digits++;
+            else if (i == start || " \t-().".indexOf(c) < 0) return false;
+        }
+        return digits >= 3;
+    }
+
     private void filterAndShow(String query) {
         if (!query.equals(lastQuery)) expandedContacts.clear();
         lastQuery = query;
         boolean idle = com.piko.launcher.util.Compat.isEmpty(query);
-        if (!idle && overview) exitOverview();
+        if (idle) {
+            conversionQuery = null;
+            currentResults = new ArrayList<>();
+            renderResults(true);
+            return;
+        }
+        if (overview) exitOverview();
         currentResults = searchEngine.searchAll(
                 prefs.flag(Prefs.FLAG_SEARCH_APPS) ? currentApps : new ArrayList<>(),
                 prefs.flag(Prefs.FLAG_SEARCH_CONTACTS) ? currentContacts : new ArrayList<>(), query);
 
-        if (!idle) {
-            String trimmed = query.trim();
-            if (prefs.flag(Prefs.FLAG_SEARCH_CURRENCY) && com.piko.launcher.core.CurrencyConverter.looksLikeConversion(trimmed)) {
-                currentResults.add(0, SearchResult.forCalc(trimmed, null));
-                com.piko.launcher.core.CurrencyConverter.convertAsync(trimmed, new com.piko.launcher.core.CurrencyConverter.Callback() {
-                    @Override
-                    public void onResult(String forQuery, double convertedValue, String toCurrency) {
-                        if (!forQuery.equals(searchInput.getText().toString().trim())) return;
-                        currentResults.set(0, SearchResult.forCalc(forQuery,
-                                com.piko.launcher.core.MathEval.format(convertedValue) + " " + toCurrency));
-                        renderResults(idle);
-                    }
-
-                    @Override
-                    public void onFailure(String forQuery) {
-                    }
-                });
-            } else if (prefs.flag(Prefs.FLAG_SEARCH_CALC) && com.piko.launcher.core.MathEval.looksLikeExpression(trimmed)) {
-                Double value = com.piko.launcher.core.MathEval.evaluate(trimmed);
-                if (value != null) {
-                    currentResults.add(0, SearchResult.forCalc(trimmed, com.piko.launcher.core.MathEval.format(value)));
-                }
+        String trimmed = query.trim();
+        if (prefs.flag(Prefs.FLAG_SEARCH_CURRENCY) && com.piko.launcher.core.CurrencyConverter.looksLikeConversion(trimmed)) {
+            currentResults.add(0, conversionRow(trimmed));
+        } else if (prefs.flag(Prefs.FLAG_SEARCH_CALC) && com.piko.launcher.core.MathEval.looksLikeExpression(trimmed)) {
+            Double value = com.piko.launcher.core.MathEval.evaluate(trimmed);
+            if (value != null) {
+                currentResults.add(0, SearchResult.forCalc(trimmed, com.piko.launcher.core.MathEval.format(value)));
             }
-            if (trimmed.equalsIgnoreCase("history") || trimmed.equalsIgnoreCase("calc history")) {
-                List<String[]> hist = prefs.calcHistory();
-                int at = 0;
-                for (String[] h : hist) currentResults.add(at++, SearchResult.forCalc(h[0], h[1]));
-                if (!com.piko.launcher.util.Compat.isEmpty(hist)) {
-                    currentResults.add(at, SearchResult.forAction(null, "Clear calculation history", "Piko", () -> {
-                        prefs.clearCalcHistory();
-                        searchInput.setText("");
-                    }).withIcon(R.drawable.ic_trash));
-                } else {
-                    currentResults.add(at, SearchResult.forAction(null, "No calculations yet", "Tap a result to save it", () -> { })
-                            .withIcon(R.drawable.ic_calc));
-                }
+        }
+        if (trimmed.equalsIgnoreCase("history") || trimmed.equalsIgnoreCase("calc history")) {
+            List<String[]> hist = prefs.calcHistory();
+            int at = 0;
+            for (String[] h : hist) currentResults.add(at++, SearchResult.forCalc(h[0], h[1]));
+            if (!com.piko.launcher.util.Compat.isEmpty(hist)) {
+                currentResults.add(at, SearchResult.forAction(null, "Clear calculation history", "Piko", () -> {
+                    prefs.clearCalcHistory();
+                    searchInput.setText("");
+                }).withIcon(R.drawable.ic_trash));
+            } else {
+                currentResults.add(at, SearchResult.forAction(null, "No calculations yet", "Tap a result to save it", () -> { })
+                        .withIcon(R.drawable.ic_calc));
             }
-            if (prefs.flag(Prefs.FLAG_SEARCH_CONTACTS) && trimmed.matches("\\+?[0-9][0-9\\s\\-().]*")
-                    && trimmed.replaceAll("[^0-9]", "").length() >= 3 && !hasContactWithNumber(trimmed)) {
-                // Not in the address book: still offer call/message for the typed number.
-                int at = !com.piko.launcher.util.Compat.isEmpty(currentResults) && currentResults.get(0).type == SearchResult.TYPE_CALC ? 1 : 0;
-                currentResults.add(at, SearchResult.forContact(new ContactInfo(-1, trimmed, trimmed)));
+        }
+        if (prefs.flag(Prefs.FLAG_SEARCH_CONTACTS) && looksLikePhoneNumber(trimmed)
+                && !hasContactWithNumber(trimmed)) {
+            // Not in the address book: still offer call/message for the typed number.
+            int at = !com.piko.launcher.util.Compat.isEmpty(currentResults) && currentResults.get(0).type == SearchResult.TYPE_CALC ? 1 : 0;
+            currentResults.add(at, SearchResult.forContact(new ContactInfo(-1, trimmed, trimmed)));
+        }
+        if (trimmed.indexOf('.') > 0 && URL_PATTERN.matcher(trimmed).matches()) {
+            int at = !com.piko.launcher.util.Compat.isEmpty(currentResults) && currentResults.get(0).type == SearchResult.TYPE_CALC ? 1 : 0;
+            String lower = trimmed.toLowerCase(java.util.Locale.ENGLISH);
+            int scheme = lower.startsWith("https://") ? 8 : lower.startsWith("http://") ? 7 : 0;
+            final String url = scheme > 0 ? trimmed : "https://" + trimmed;
+            String host = trimmed.substring(scheme);
+            if (host.startsWith("www.")) host = host.substring(4);
+            if (host.indexOf('/') >= 0) host = host.substring(0, host.indexOf('/'));
+            currentResults.add(at, SearchResult.forAction(null, "Open " + trimmed, "Website", () -> openUrl(url))
+                    .withIcon(HomeIconViewFactory.iconForKind("url")).pinnable("url", url).chipLabel(host));
+        }
+        if (prefs.flag(Prefs.FLAG_SEARCH_CONTACTS) && trimmed.indexOf('@') > 0 && EMAIL.matcher(trimmed).matches()) {
+            int at = !com.piko.launcher.util.Compat.isEmpty(currentResults) && currentResults.get(0).type == SearchResult.TYPE_CALC ? 1 : 0;
+            currentResults.addAll(at, emailRows(trimmed));
+        }
+        if (prefs.flag(Prefs.FLAG_SEARCH_WEB)) {
+            List<SearchResult.Chip> chips = new ArrayList<>();
+            for (com.piko.launcher.core.WebSearchEngines.Engine e : webEngines()) {
+                final String engineId = e.id;
+                SearchResult.Chip c = new SearchResult.Chip();
+                c.badge = com.piko.launcher.util.Compat.isEmpty(e.label) ? "?" : e.label.substring(0, 1);
+                c.label = e.label;
+                c.color = chipColor("web");
+                c.run = () -> IntentUtil.webSearch(this, engineId, trimmed);
+                c.onLongPress = v -> {
+                    SearchResult pin = SearchResult.forAction(null, e.label + " · " + trimmed,
+                            trimmed, null).pinnable("web", engineId + "\n" + trimmed);
+                    showAddToHome(v, pin);
+                };
+                chips.add(c);
             }
-            if (URL_PATTERN.matcher(trimmed).matches()) {
-                int at = !com.piko.launcher.util.Compat.isEmpty(currentResults) && currentResults.get(0).type == SearchResult.TYPE_CALC ? 1 : 0;
-                final String url = trimmed.matches("(?i)^https?://.*") ? trimmed : "https://" + trimmed;
-                String host = trimmed.replaceFirst("(?i)^https?://", "").replaceFirst("^www\\.", "").replaceFirst("[/?#].*$", "");
-                currentResults.add(at, SearchResult.forAction(null, "Open " + trimmed, "Website", () -> openUrl(url))
-                        .withIcon(HomeIconViewFactory.iconForKind("url")).pinnable("url", url).chipLabel(host));
-            }
-            if (prefs.flag(Prefs.FLAG_SEARCH_CONTACTS) && EMAIL.matcher(trimmed).matches()) {
-                int at = !com.piko.launcher.util.Compat.isEmpty(currentResults) && currentResults.get(0).type == SearchResult.TYPE_CALC ? 1 : 0;
-                currentResults.addAll(at, emailRows(trimmed));
-            }
-            if (prefs.flag(Prefs.FLAG_SEARCH_WEB)) {
-                List<SearchResult.Chip> chips = new ArrayList<>();
-                for (String engineId : prefs.enabledSearchEngines()) {
-                    com.piko.launcher.core.WebSearchEngines.Engine e = prefs.engineById(engineId);
-                    SearchResult.Chip c = new SearchResult.Chip();
-                    c.badge = e.label.substring(0, 1);
-                    c.label = e.label;
-                    c.color = chipColor("web");
-                    c.run = () -> IntentUtil.webSearch(this, engineId, trimmed);
-                    c.onLongPress = v -> {
-                        SearchResult pin = SearchResult.forAction(null, e.label + " · " + trimmed,
-                                trimmed, null).pinnable("web", engineId + "\n" + trimmed);
-                        showAddToHome(v, pin);
-                    };
-                    chips.add(c);
-                }
-                // A handful of engines fit in one strip; more wrap onto extra strips.
-                for (int i = 0; i < chips.size(); i += 5) {
-                    currentResults.add(SearchResult.forChips(new ArrayList<>(chips.subList(i, Math.min(chips.size(), i + 5)))));
-                }
+            // A handful of engines fit in one strip; more wrap onto extra strips.
+            for (int i = 0; i < chips.size(); i += 5) {
+                currentResults.add(SearchResult.forChips(new ArrayList<>(chips.subList(i, Math.min(chips.size(), i + 5)))));
             }
         }
         currentResults = explodeContacts(currentResults, query);
-        if (!idle && prefs.flag(Prefs.FLAG_QUICK_ACTIONS)) addQuickActions(query.trim());
+        if (prefs.flag(Prefs.FLAG_QUICK_ACTIONS)) addQuickActions(trimmed);
 
-        renderResults(idle);
+        renderResults(false);
     }
 
     private static int chipColor(String kind) {
@@ -715,13 +878,17 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         }
     }
 
-    /** A header row that toggles a strip of compact action buttons shown right after it. */
-    private List<SearchResult> group(String key, String title, String sub, int icon, String copy, List<SearchResult> kids) {
-        return group(key, title, sub, icon, copy, kids, false);
+    private interface Kids {
+        List<SearchResult> build();
     }
 
-    /** {@code fixed}: nothing to collapse (a lone result), so the buttons are always shown and the header is a plain label. */
-    private List<SearchResult> group(String key, String title, String sub, int icon, String copy, List<SearchResult> kids, boolean fixed) {
+    /**
+     * A header row that toggles a strip of compact action buttons shown right after it.
+     * The buttons are built when the strip is first shown (see {@link #renderResults}): a short query matches many
+     * contacts, and most of them are never opened.
+     * {@code fixed}: nothing to collapse (a lone result), so the buttons are always shown and the header is a plain label.
+     */
+    private List<SearchResult> group(String key, String title, String sub, int icon, String copy, Kids kids, boolean fixed) {
         List<SearchResult> rows = new ArrayList<>();
         SearchResult header = SearchResult.forAction(null, title, sub, () -> {
             if (fixed) return;
@@ -731,18 +898,20 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         header.groupKey = key;
         header.groupFixed = fixed;
         rows.add(header);
-        List<SearchResult.Chip> chips = new ArrayList<>();
-        for (SearchResult k : kids) {
-            SearchResult.Chip c = new SearchResult.Chip();
-            c.icon = k.icon;
-            c.badge = k.badge;
-            c.label = chipText(k);
-            c.color = chipColor(k.shortcutKind);
-            c.run = k.action;
-            if (k.shortcutKind != null) c.onLongPress = v -> showAddToHome(v, k);
-            chips.add(c);
-        }
-        SearchResult strip = SearchResult.forChips(chips);
+        SearchResult strip = SearchResult.forChips(null);
+        strip.action = () -> {
+            strip.chips = new ArrayList<>();
+            for (SearchResult k : kids.build()) {
+                SearchResult.Chip c = new SearchResult.Chip();
+                c.icon = k.icon;
+                c.badge = k.badge;
+                c.label = chipText(k);
+                c.color = chipColor(k.shortcutKind);
+                c.run = k.action;
+                if (k.shortcutKind != null) c.onLongPress = v -> showAddToHome(v, k);
+                strip.chips.add(c);
+            }
+        };
         strip.groupKey = key;
         strip.groupFixed = fixed;
         rows.add(strip);
@@ -779,27 +948,28 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             final ContactInfo c = r.contact;
             final String who = c.name.equals(c.phoneNumber) ? c.phoneNumber : c.name;
             final String sub = c.name.equals(c.phoneNumber) ? "" : c.phoneNumber;
-            final String q = query;
-            List<SearchResult> kids = new ArrayList<>();
-            List<SearchResult> out0 = out;
-            out = kids;
-            if (prefs.flag(Prefs.FLAG_ACTION_CALL)) out.add(contactAction("call", c.phoneNumber, getString(R.string.act_call, who), sub, c, q,
-                    () -> doCall(c.phoneNumber)));
-            if (prefs.flag(Prefs.FLAG_ACTION_SMS)) out.add(contactAction("sms", c.phoneNumber, getString(R.string.act_sms, who), sub, c, q,
-                    () -> IntentUtil.sendSms(this, c.phoneNumber)));
-            if (prefs.flag(Prefs.FLAG_ACTION_WA_MESSAGE)) out.add(contactAction("wa", c.phoneNumber, getString(R.string.act_wa_message, who), sub, c, q,
-                    () -> IntentUtil.whatsAppMessage(this, c.phoneNumber)));
-            if (prefs.flag(Prefs.FLAG_ACTION_WA_CALL)) out.add(contactAction("wacall", c.phoneNumber, getString(R.string.act_wa_call, who), sub, c, q,
-                    () -> IntentUtil.whatsAppCall(this, c.phoneNumber, false)));
-            if (c.contactId >= 0) out.add(contactAction("contact", String.valueOf(c.contactId), getString(R.string.act_open_contact, who), sub, c, q,
-                    () -> IntentUtil.openContactInfo(this, c.contactId)));
-            else out.add(contactAction("addcontact", c.phoneNumber, getString(R.string.act_add_contact), c.phoneNumber, c, q,
-                    () -> addToContacts(c.phoneNumber)));
-            out.add(contactAction("copy", c.phoneNumber, getString(R.string.act_copy_number, who), sub, c, q,
-                    () -> IntentUtil.copyToClipboard(this, "number", c.phoneNumber)));
-            out = out0;
-            out.addAll(group("c:" + SearchEngine.contactKey(c), who, sub, R.drawable.ic_person, c.phoneNumber, kids, contactCount == 1));
+            out.addAll(group("c:" + SearchEngine.contactKey(c), who, sub, R.drawable.ic_person, c.phoneNumber,
+                    () -> contactActions(c, who, sub, query), contactCount == 1));
         }
+        return out;
+    }
+
+    private List<SearchResult> contactActions(ContactInfo c, String who, String sub, String q) {
+        List<SearchResult> out = new ArrayList<>();
+        if (prefs.flag(Prefs.FLAG_ACTION_CALL)) out.add(contactAction("call", c.phoneNumber, getString(R.string.act_call, who), sub, c, q,
+                () -> doCall(c.phoneNumber)));
+        if (prefs.flag(Prefs.FLAG_ACTION_SMS)) out.add(contactAction("sms", c.phoneNumber, getString(R.string.act_sms, who), sub, c, q,
+                () -> IntentUtil.sendSms(this, c.phoneNumber)));
+        if (prefs.flag(Prefs.FLAG_ACTION_WA_MESSAGE)) out.add(contactAction("wa", c.phoneNumber, getString(R.string.act_wa_message, who), sub, c, q,
+                () -> IntentUtil.whatsAppMessage(this, c.phoneNumber)));
+        if (prefs.flag(Prefs.FLAG_ACTION_WA_CALL)) out.add(contactAction("wacall", c.phoneNumber, getString(R.string.act_wa_call, who), sub, c, q,
+                () -> IntentUtil.whatsAppCall(this, c.phoneNumber, false)));
+        if (c.contactId >= 0) out.add(contactAction("contact", String.valueOf(c.contactId), getString(R.string.act_open_contact, who), sub, c, q,
+                () -> IntentUtil.openContactInfo(this, c.contactId)));
+        else out.add(contactAction("addcontact", c.phoneNumber, getString(R.string.act_add_contact), c.phoneNumber, c, q,
+                () -> addToContacts(c.phoneNumber)));
+        out.add(contactAction("copy", c.phoneNumber, getString(R.string.act_copy_number, who), sub, c, q,
+                () -> IntentUtil.copyToClipboard(this, "number", c.phoneNumber)));
         return out;
     }
 
@@ -812,7 +982,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         kids.add(SearchResult.forAction(null, getString(R.string.act_copy_email), email,
                 () -> IntentUtil.copyToClipboard(this, "email", email))
                 .withIcon(HomeIconViewFactory.iconForKind("copyemail")).pinnable("copyemail", email));
-        return group("e:" + email, email, "", R.drawable.ic_mail, email, kids, true);
+        return group("e:" + email, email, "", R.drawable.ic_mail, email, () -> kids, true);
     }
 
     private static final java.util.regex.Pattern URL_PATTERN = java.util.regex.Pattern.compile(
@@ -879,16 +1049,27 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             {"setup", "Run setup again", "setup welcome first run"},
     };
 
+    private static final String[] PIKO_KEYWORDS = new String[PIKO_ACTIONS.length];
+
+    static {
+        for (int i = 0; i < PIKO_ACTIONS.length; i++) {
+            PIKO_KEYWORDS[i] = " " + PIKO_ACTIONS[i][1].toLowerCase(java.util.Locale.ENGLISH) + " " + PIKO_ACTIONS[i][2];
+        }
+    }
+
+    private static final java.util.regex.Pattern SPACES = java.util.regex.Pattern.compile("\\s+");
+
     private void addQuickActions(String query) {
         String q = query.toLowerCase(java.util.Locale.ENGLISH);
         if (q.length() < 2) return;
-        String[] tokens = q.split("\\s+");
+        String[] tokens = SPACES.split(q);
         int at = 0;
         for (int i = 0; i < currentResults.size(); i++) {
             if (currentResults.get(i).type == SearchResult.TYPE_APP) at = i + 1;
         }
-        for (String[] a : PIKO_ACTIONS) {
-            String hay = " " + a[1].toLowerCase(java.util.Locale.ENGLISH) + " " + a[2];
+        for (int i = 0; i < PIKO_ACTIONS.length; i++) {
+            String[] a = PIKO_ACTIONS[i];
+            String hay = PIKO_KEYWORDS[i];
             boolean all = true;
             for (String t : tokens) if (!hay.contains(" " + t)) all = false;
             if (!all) continue;
@@ -912,6 +1093,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             case "addpage": addPage(gridPages.size()); break;
             case "setdefault":
                 prefs.setDefaultPage(pager.getCurrentItem());
+                updatePageIndicator(pager.getCurrentItem());
                 Toast.makeText(this, R.string.ov_default_set, Toast.LENGTH_SHORT).show();
                 break;
             case "hidenames":
@@ -958,6 +1140,9 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             case "intent": {
                 try {
                     Intent i = com.piko.launcher.util.Compat.parseUri(data.substring(data.indexOf('\n') + 1));
+                    // Checked again here: the shortcut may have been saved by an older version, which did not check.
+                    i = InstallShortcutReceiver.safeTarget(this, i);
+                    if (i == null) throw new SecurityException();
                     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(i);
                 } catch (Exception e) {
@@ -981,10 +1166,10 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     }
 
     private boolean hasContactWithNumber(String typed) {
-        String digits = typed.replaceAll("[^0-9]", "");
+        String digits = SearchEngine.digits(typed);
         for (SearchResult r : currentResults) {
             if (r.type == SearchResult.TYPE_CONTACT
-                    && r.contact.phoneNumber.replaceAll("[^0-9]", "").endsWith(digits)) return true;
+                    && SearchEngine.digits(r.contact.phoneNumber).endsWith(digits)) return true;
         }
         return false;
     }
@@ -997,6 +1182,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
                 boolean open = r.groupFixed || expandedContacts.contains(r.groupKey);
                 if (r.type == SearchResult.TYPE_CHIPS) {
                     if (!open) continue;
+                    if (r.chips == null) r.action.run();
                 } else {
                     r.group = r.groupFixed ? SearchResult.GROUP_FIXED : open ? SearchResult.GROUP_OPEN : SearchResult.GROUP_HEADER;
                 }
@@ -1015,9 +1201,9 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     }
 
     private void launchApp(AppInfo app) {
+        IntentUtil.launchApp(this, app);
         usageStore.recordLaunch(app.key());
         searchEngine.recordChoice(searchInput.getText().toString(), app.key());
-        IntentUtil.launchApp(this, app);
         searchInput.setText("");
         hideKeyboard();
     }
@@ -1058,7 +1244,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     // --------------------------------------------------------- add to grid
 
     private HomeGridLayout gridForPage(int pageId) {
-        return gridPages.get(pageId);
+        return gridPages.get(Math.max(0, Math.min(pageId, gridPages.size() - 1)));
     }
 
     private void showAddItemMenu(HomeGridLayout grid, int pageIndex, int col, int row) {
@@ -1123,7 +1309,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     }
 
     /** Puts a new item in the first free cell, preferring the page the user is looking at. */
-    private void placeOnHome(HomeItem item) {
+    private boolean placeOnHome(HomeItem item) {
         int current = pager.getCurrentItem();
         for (int n = 0; n < gridPages.size(); n++) {
             int p = (current + n) % gridPages.size();
@@ -1137,9 +1323,10 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             layoutStore.saveAll(homeItems);
             grid.addView(viewForItem(item), grid.gridParams(cell[0], cell[1], 1, 1));
             Toast.makeText(this, R.string.menu_add_to_home, Toast.LENGTH_SHORT).show();
-            return;
+            return true;
         }
         Toast.makeText(this, R.string.widget_add_failed, Toast.LENGTH_SHORT).show();
+        return false;
     }
 
     /** Builds and wires the home view for an app, shortcut or folder item. */
@@ -1221,11 +1408,14 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
                 listener.onPick(adapter.getAppAt(position), v, dialog));
 
         dialog.show();
+        track(dialog);
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        // Results arrive before onResume: don't save a stale list over what was added from outside meanwhile.
+        if (prefs.layoutRevision() != builtLayoutRevision) homeItems = layoutStore.loadAll();
         if (requestCode == REQ_PICK_WIDGET_PROVIDER) {
             if (resultCode != RESULT_OK || data == null) return;
             ComponentName provider = data.getParcelableExtra(WidgetPickerActivity.EXTRA_PROVIDER);
@@ -1237,21 +1427,36 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             String path = saveShortcutIcon(data.getData());
             if (path == null) {
                 Toast.makeText(this, R.string.widget_add_failed, Toast.LENGTH_SHORT).show();
+            } else if (editIconPreview == null) {
+                // The process died behind the picker and took the edit dialog with it: apply the icon directly.
+                editingShortcut.iconPath = path;
+                layoutStore.saveAll(homeItems);
+                refreshItemView(editingShortcut);
+                editingShortcut = null;
             } else {
                 editedIconPath = path;
                 refreshEditIconPreview();
             }
-        } else if (requestCode == REQ_BIND_WIDGET) {
-            if (resultCode == RESULT_OK) {
-                proceedAfterWidgetBind(pendingWidgetId);
-            } else {
-                widgetHostController.deleteAppWidgetId(pendingWidgetId);
-            }
-        } else if (requestCode == REQ_CONFIGURE_WIDGET) {
-            if (resultCode == RESULT_OK) {
-                placeWidget(pendingWidgetId);
-            } else {
-                widgetHostController.deleteAppWidgetId(pendingWidgetId);
+        } else if (requestCode == REQ_BIND_WIDGET || requestCode == REQ_CONFIGURE_WIDGET) {
+            int id = pendingWidgetId;
+            if (id < 0 && data != null) id = data.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1);
+            pendingWidgetId = -1;
+            if (id < 0) return;
+            if (resultCode != RESULT_OK) widgetHostController.deleteAppWidgetId(id);
+            else if (requestCode == REQ_BIND_WIDGET) proceedAfterWidgetBind(id);
+            else placeWidget(id);
+        }
+    }
+
+    private void refreshItemView(HomeItem item) {
+        for (HomeGridLayout grid : gridPages) {
+            for (int i = 0; i < grid.getChildCount(); i++) {
+                View child = grid.getChildAt(i);
+                if (child.getTag() != item) continue;
+                ViewGroup.LayoutParams lp = child.getLayoutParams();
+                grid.removeViewAt(i);
+                grid.addView(viewForItem(item), i, lp);
+                return;
             }
         }
     }
@@ -1264,14 +1469,20 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     @android.annotation.TargetApi(16)
     private void startWidgetBind(ComponentName provider) {
         int widgetId = widgetHostController.allocateAppWidgetId();
-        pendingWidgetId = widgetId;
         if (widgetHostController.manager().bindAppWidgetIdIfAllowed(widgetId, provider)) {
             proceedAfterWidgetBind(widgetId);
         } else {
             Intent bindIntent = new Intent(AppWidgetManager.ACTION_APPWIDGET_BIND);
             bindIntent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId);
             bindIntent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, provider);
-            startActivityForResult(bindIntent, REQ_BIND_WIDGET);
+            pendingWidgetId = widgetId;
+            try {
+                startActivityForResult(bindIntent, REQ_BIND_WIDGET);
+            } catch (Exception e) {
+                pendingWidgetId = -1;
+                widgetHostController.deleteAppWidgetId(widgetId);
+                Toast.makeText(this, R.string.widget_add_failed, Toast.LENGTH_SHORT).show();
+            }
         }
     }
 
@@ -1283,14 +1494,24 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             return;
         }
         if (info.configure != null) {
-            Intent configureIntent = new Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE);
-            configureIntent.setComponent(info.configure);
-            configureIntent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId);
+            pendingWidgetId = widgetId;
             try {
-                startActivityForResult(configureIntent, REQ_CONFIGURE_WIDGET);
+                if (android.os.Build.VERSION.SDK_INT >= 21) {
+                    // Goes through the system, which may also open configure activities that are not exported.
+                    Bundle options = android.os.Build.VERSION.SDK_INT < 34 ? null : android.app.ActivityOptions.makeBasic()
+                            .setPendingIntentBackgroundActivityStartMode(
+                                    android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED).toBundle();
+                    widgetHostController.host().startAppWidgetConfigureActivityForResult(this, widgetId, 0, REQ_CONFIGURE_WIDGET, options);
+                } else {
+                    Intent configureIntent = new Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE);
+                    configureIntent.setComponent(info.configure);
+                    configureIntent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId);
+                    startActivityForResult(configureIntent, REQ_CONFIGURE_WIDGET);
+                }
                 return;
             } catch (Exception e) {
                 // Declared a configure activity that can't actually be launched; fall through to defaults.
+                pendingWidgetId = -1;
             }
         }
         placeWidget(widgetId);
@@ -1311,13 +1532,14 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             return;
         }
         HomeGridLayout grid = gridForPage(pendingWidgetPage);
-        int cellSize = grid.getCellSize() > 0 ? grid.getCellSize() : 1;
-        // AppWidgetProviderInfo.minWidth/minHeight are in dp; cellSize is in px.
-        float density = getResources().getDisplayMetrics().density;
-        int minWidthPx = Math.round(info.minWidth * density);
-        int minHeightPx = Math.round(info.minHeight * density);
-        int colSpan = Math.max(1, Math.min(grid.getColumns(), (int) Math.ceil(minWidthPx / (double) cellSize)));
-        int rowSpan = Math.max(1, Math.min(grid.getRows(), (int) Math.ceil(minHeightPx / (double) cellSize)));
+        finishPopulating();
+        // A result delivered after the process died arrives before the first layout, so the grid may have no size yet.
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        double cellW = Math.max(1, grid.getWidth() > 0 ? grid.getWidth() : dm.widthPixels) / (double) grid.getColumns();
+        double cellH = Math.max(1, grid.getHeight() > 0 ? grid.getHeight() : dm.heightPixels) / (double) grid.getRows();
+        // AppWidgetManager already converted minWidth/minHeight to px.
+        int colSpan = Math.max(1, Math.min(grid.getColumns(), (int) Math.ceil(info.minWidth / cellW)));
+        int rowSpan = Math.max(1, Math.min(grid.getRows(), (int) Math.ceil(info.minHeight / cellH)));
 
         int col = pendingWidgetCol;
         int row = pendingWidgetRow;
@@ -1339,7 +1561,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
 
         HomeItem item = new HomeItem();
         item.type = HomeItem.TYPE_WIDGET;
-        item.page = pendingWidgetPage;
+        item.page = gridPages.indexOf(grid);
         item.col = col;
         item.row = row;
         item.colSpan = colSpan;
@@ -1363,6 +1585,10 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     }
 
     private int[] findFreeArea(HomeGridLayout grid, int colSpan, int rowSpan) {
+        finishPopulating();
+        // A widget saved for a bigger grid can be wider than this one.
+        colSpan = Math.min(colSpan, grid.getColumns());
+        rowSpan = Math.min(rowSpan, grid.getRows());
         for (int r = 0; r <= grid.getRows() - rowSpan; r++) {
             for (int c = 0; c <= grid.getColumns() - colSpan; c++) {
                 if (grid.isAreaFree(c, r, colSpan, rowSpan, null)) return new int[]{c, r};
@@ -1374,7 +1600,9 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     // ------------------------------------------------------------- folders
 
     private AppInfo appForKey(String key) {
-        for (AppInfo a : rawApps) if (a.key().equals(key)) return a;
+        for (AppInfo a : rawApps) if (a.key().equals(key)) {
+            return com.piko.launcher.core.AppCustomizationStore.get(this).applyTo(a);
+        }
         int slash = key.indexOf('/');
         return slash < 0 ? null : new AppInfo(key.substring(0, slash), key.substring(slash + 1), key.substring(0, slash));
     }
@@ -1426,7 +1654,11 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         choose.setText(R.string.shortcut_choose_icon);
         choose.setOnClickListener(v -> {
             Intent pick = new Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE);
-            startActivityForResult(pick, REQ_PICK_SHORTCUT_ICON);
+            try {
+                startActivityForResult(pick, REQ_PICK_SHORTCUT_ICON);
+            } catch (Exception e) {
+                Toast.makeText(this, R.string.widget_add_failed, Toast.LENGTH_SHORT).show();
+            }
         });
         iconRow.addView(choose);
         android.widget.Button reset = new android.widget.Button(this);
@@ -1439,7 +1671,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         box.addView(iconRow);
         refreshEditIconPreview();
 
-        new AlertDialog.Builder(this)
+        track(new AlertDialog.Builder(this)
                 .setTitle(R.string.menu_edit_shortcut)
                 .setView(box)
                 .setPositiveButton(R.string.action_save, (d, w) -> {
@@ -1466,7 +1698,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
                 })
                 .setNegativeButton(R.string.action_cancel, (d, w) -> editingShortcut = null)
                 .setOnCancelListener(d -> editingShortcut = null)
-                .show();
+                .show());
     }
 
     private void refreshEditIconPreview() {
@@ -1486,10 +1718,21 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
 
     /** Scales the picked image to a square icon and stores it in app-private storage. */
     private String saveShortcutIcon(android.net.Uri uri) {
+        int size = dp(96);
+        android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
         try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
-            android.graphics.Bitmap src = android.graphics.BitmapFactory.decodeStream(in);
+            android.graphics.BitmapFactory.decodeStream(in, null, opts);
+        } catch (Exception e) {
+            return null;
+        }
+        // A camera photo decoded at full size can exhaust the heap.
+        opts.inSampleSize = 1;
+        while (Math.min(opts.outWidth, opts.outHeight) / (opts.inSampleSize * 2) >= size) opts.inSampleSize *= 2;
+        opts.inJustDecodeBounds = false;
+        try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+            android.graphics.Bitmap src = android.graphics.BitmapFactory.decodeStream(in, null, opts);
             if (src == null) return null;
-            int size = dp(96);
             int side = Math.min(src.getWidth(), src.getHeight());
             android.graphics.Bitmap square = android.graphics.Bitmap.createBitmap(src,
                     (src.getWidth() - side) / 2, (src.getHeight() - side) / 2, side, side);
@@ -1510,7 +1753,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         EditText input = new EditText(this);
         input.setText(item.label);
         input.setSingleLine(true);
-        new AlertDialog.Builder(this)
+        track(new AlertDialog.Builder(this)
                 .setTitle(R.string.menu_rename)
                 .setView(input)
                 .setPositiveButton(R.string.action_save, (d, w) -> {
@@ -1522,7 +1765,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
                     if (label != null) label.setText(name);
                 })
                 .setNegativeButton(R.string.action_cancel, null)
-                .show();
+                .show());
     }
 
     /** Pick an existing folder (or a new one) to move this app into. */
@@ -1536,12 +1779,13 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             }
         }
         names.add(getString(R.string.new_folder));
-        new AlertDialog.Builder(this)
+        track(new AlertDialog.Builder(this)
                 .setTitle(R.string.menu_add_to_folder)
                 .setItems(names.toArray(new String[0]), (d, which) -> {
                     String key = app.packageName + "/" + app.activityName;
                     if (which < folders.size()) {
-                        folders.get(which).children.add(key);
+                        List<String> children = folders.get(which).children;
+                        if (!children.contains(key)) children.add(key);
                         removeHomeItem(grid, app, child);
                         layoutStore.saveAll(homeItems);
                         return;
@@ -1562,7 +1806,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
                     grid.addView(fv, paramsFor(grid, folder));
                     renameItem(folder, fv);
                 })
-                .show();
+                .show());
     }
 
     private void openFolder(HomeItem folder, View anchor) {
@@ -1591,15 +1835,17 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
                 menu.getMenu().add(0, 2, 1, R.string.menu_app_info);
                 menu.setOnMenuItemClickListener(m -> {
                     if (m.getItemId() == 1) {
-                        folder.children.remove(key);
-                        layoutStore.saveAll(homeItems);
                         dialog.dismiss();
                         HomeItem item = new HomeItem();
                         item.type = HomeItem.TYPE_APP;
                         item.packageName = app.packageName;
                         item.activityName = app.activityName;
                         item.label = app.label;
-                        placeOnHome(item);
+                        // With no free cell anywhere the app stays in the folder instead of vanishing.
+                        if (placeOnHome(item)) {
+                            folder.children.remove(key);
+                            layoutStore.saveAll(homeItems);
+                        }
                     } else {
                         IntentUtil.openAppInfo(this, app.packageName);
                     }
@@ -1627,6 +1873,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         });
         box.addView(add);
         dialog.show();
+        track(dialog);
     }
 
     private void showHomeItemMenu(HomeGridLayout grid, View child) {
@@ -1694,9 +1941,9 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             if (gridPages.size() >= 8) return null;
             HomeGridLayout fresh = createGrid(gridPages.size(), prefs.columns(), prefs.rows());
             gridPages.add(fresh);
+            populateGridPage(fresh, gridPages.size() - 1);
             pager.addView(fresh);
             prefs.setGridPageCount(gridPages.size());
-            builtLayoutRevision = prefs.layoutRevision();
             buildPageIndicator(gridPages.size());
             updatePageIndicator(pager.getCurrentItem());
         }
@@ -1751,6 +1998,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         ovTidy = ovButton(R.drawable.ic_grid, R.string.ov_tidy, v -> tidyPage());
         ovDefault = ovButton(R.drawable.ic_home, R.string.ov_set_default, v -> {
             prefs.setDefaultPage(pager.getCurrentItem());
+            updatePageIndicator(pager.getCurrentItem());
             updateOverviewTitle();
             Toast.makeText(this, R.string.ov_default_set, Toast.LENGTH_SHORT).show();
         });
@@ -1876,8 +2124,8 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
                 if (dragCard != v) return false;
                 switch (com.piko.launcher.util.Compat.actionMasked(ev)) {
                     case MotionEvent.ACTION_MOVE: dragStripCard(ev.getRawX()); return true;
-                    case MotionEvent.ACTION_UP:
-                    case MotionEvent.ACTION_CANCEL: dropStripCard(); return true;
+                    case MotionEvent.ACTION_CANCEL: dragTarget = dragFrom; // fall through: put it back
+                    case MotionEvent.ACTION_UP: dropStripCard(); return true;
                 }
                 return true;
             });
@@ -1932,6 +2180,10 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     private void dropStripCard() {
         int to = dragTarget;
         int from = dragFrom;
+        com.piko.launcher.util.Compat.setElevation(dragCard, 0);
+        com.piko.launcher.util.Compat.setScale(dragCard, 1f);
+        // Still-running slide animations would overwrite the positions the strip gets below.
+        for (int i = 0; i < ovStrip.getChildCount(); i++) com.piko.launcher.util.Compat.animate(ovStrip.getChildAt(i)).cancel();
         dragCard = null;
         dragFrom = -1;
         if (to == from) {
@@ -1956,6 +2208,14 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (com.piko.launcher.util.Compat.actionMasked(ev) == MotionEvent.ACTION_DOWN) {
+            if (prefs.layoutRevision() != builtLayoutRevision) {
+                // A shortcut was installed while Piko was in front; editing the old list would drop it.
+                com.piko.launcher.util.Compat.recreate(this);
+                return true;
+            }
+            finishPopulating();
+        }
         if (overview) {
             switch (com.piko.launcher.util.Compat.actionMasked(ev)) {
                 case MotionEvent.ACTION_DOWN: {
@@ -1990,6 +2250,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
 
     private void enterOverview() {
         if (overview) return;
+        if (overviewBar == null) buildOverviewBar();
         overview = true;
         for (HomeGridLayout g : gridPages) g.setLongPressEnabled(false);
         searchInput.clearFocus();
@@ -2021,12 +2282,22 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     private void exitOverview() {
         if (!overview) return;
         overview = false;
+        if (dragCard != null) {
+            dragTarget = dragFrom;
+            dropStripCard();
+        }
         cancelPlacing();
         for (HomeGridLayout g : gridPages) g.setLongPressEnabled(true);
         com.piko.launcher.util.Compat.animate(pagerRoot).scaleX(1f).scaleY(1f).translationY(0f).setDuration(220)
-                .withEndAction(() -> com.piko.launcher.util.Compat.setBackground(pagerRoot, null)).start();
-        com.piko.launcher.util.Compat.animate(overviewBar).alpha(0f).setDuration(180).withEndAction(() -> overviewBar.setVisibility(View.GONE)).start();
-        com.piko.launcher.util.Compat.animate(overviewTop).alpha(0f).setDuration(180).withEndAction(() -> overviewTop.setVisibility(View.GONE)).start();
+                .withEndAction(() -> {
+                    if (!overview) com.piko.launcher.util.Compat.setBackground(pagerRoot, null);
+                }).start();
+        com.piko.launcher.util.Compat.animate(overviewBar).alpha(0f).setDuration(180).withEndAction(() -> {
+            if (!overview) overviewBar.setVisibility(View.GONE);
+        }).start();
+        com.piko.launcher.util.Compat.animate(overviewTop).alpha(0f).setDuration(180).withEndAction(() -> {
+            if (!overview) overviewTop.setVisibility(View.GONE);
+        }).start();
         ovAddPage.setVisibility(View.GONE);
         ovAddLeft.setVisibility(View.GONE);
         ovPrev.setVisibility(View.GONE);
@@ -2063,11 +2334,12 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     private void rebuildGridPages(int count, int focusIndex) {
         for (HomeGridLayout g : gridPages) pager.removeView(g);
         gridPages.clear();
+        unpopulated.clear();
         prefs.setGridPageCount(count);
-        builtLayoutRevision = prefs.layoutRevision();
         for (int i = 0; i < count; i++) {
             HomeGridLayout grid = createGrid(i, prefs.columns(), prefs.rows());
             gridPages.add(grid);
+            populateGridPage(grid, i);
             pager.addView(grid);
         }
         buildPageIndicator(count);
@@ -2116,12 +2388,12 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             doDelete.onClick(null, 0);
             return;
         }
-        new AlertDialog.Builder(this)
+        track(new AlertDialog.Builder(this)
                 .setTitle("Delete page " + (g + 1) + "?")
                 .setMessage(count + " item(s) on it will be removed.")
                 .setPositiveButton(R.string.action_remove, doDelete)
                 .setNegativeButton(R.string.action_cancel, null)
-                .show();
+                .show());
     }
 
     private void movePage(int dir) {
@@ -2151,6 +2423,9 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         });
         boolean[][] used = new boolean[rws][cols];
         for (HomeItem it : onPage) {
+            it.colSpan = Math.min(it.colSpan, cols);
+            it.rowSpan = Math.min(it.rowSpan, rws);
+            float fx = it.fx, fy = it.fy, fw = it.fw, fh = it.fh;
             it.fx = it.fy = -1f;
             it.fw = it.fh = -1f;
             boolean placed = false;
@@ -2167,6 +2442,13 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
                     placed = true;
                 }
             }
+            if (!placed) {
+                // Free-form pages can hold more than the grid has cells for: leave the rest where it was.
+                it.fx = fx;
+                it.fy = fy;
+                it.fw = fw;
+                it.fh = fh;
+            }
         }
         rebuildGridPages(gridPages.size(), g);
         Toast.makeText(this, "Page tidied", Toast.LENGTH_SHORT).show();
@@ -2180,7 +2462,7 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     private void showMovePagePicker(HomeGridLayout sourceGrid, HomeItem item, View child) {
         String[] labels = new String[gridPages.size()];
         for (int i = 0; i < labels.length; i++) labels[i] = getString(R.string.page_home) + " " + (i + 1);
-        new AlertDialog.Builder(this)
+        track(new AlertDialog.Builder(this)
                 .setItems(labels, (dialog, which) -> {
                     if (which == item.page) return;
                     HomeGridLayout targetGrid = gridPages.get(which);
@@ -2193,18 +2475,19 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
                     item.page = which;
                     item.col = free[0];
                     item.row = free[1];
+                    item.fx = item.fy = -1f; // the old page's free-form spot would come back after a restart
                     layoutStore.saveAll(homeItems);
-                    targetGrid.addView(child, targetGrid.gridParams(item.col, item.row, item.colSpan, item.rowSpan));
+                    targetGrid.addView(child, paramsFor(targetGrid, item));
                 })
-                .show();
+                .show());
     }
 
     private void confirmRemoveHomeItem(HomeGridLayout grid, HomeItem item, View child) {
-        new AlertDialog.Builder(this)
+        track(new AlertDialog.Builder(this)
                 .setTitle(R.string.confirm_remove_home_item_title)
                 .setPositiveButton(R.string.action_remove, (dialog, which) -> removeHomeItem(grid, item, child))
                 .setNegativeButton(R.string.action_cancel, null)
-                .show();
+                .show());
     }
 
     private void removeHomeItem(HomeGridLayout grid, HomeItem item, View child) {
@@ -2230,13 +2513,23 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     private void doCall(String number) {
         if (prefs.directCall()) {
             if (PermissionUtil.has(this, android.Manifest.permission.CALL_PHONE)) {
-                IntentUtil.callDirect(this, number);
+                call(number, true);
             } else {
                 pendingDirectCallNumber = number;
                 PermissionUtil.requestCallPhone(this);
             }
         } else {
-            IntentUtil.dial(this, number);
+            call(number, false);
+        }
+    }
+
+    /** Tablets may have no dialer at all. */
+    private void call(String number, boolean direct) {
+        try {
+            if (direct) IntentUtil.callDirect(this, number);
+            else IntentUtil.dial(this, number);
+        } catch (Exception e) {
+            Toast.makeText(this, R.string.no_results, Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -2245,10 +2538,10 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == PermissionUtil.REQ_CALL_PHONE && pendingDirectCallNumber != null) {
             if (grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                IntentUtil.callDirect(this, pendingDirectCallNumber);
+                call(pendingDirectCallNumber, true);
             } else {
                 Toast.makeText(this, R.string.permission_call_denied, Toast.LENGTH_SHORT).show();
-                IntentUtil.dial(this, pendingDirectCallNumber);
+                call(pendingDirectCallNumber, false);
             }
             pendingDirectCallNumber = null;
         }
@@ -2261,9 +2554,12 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
 
     // -------------------------------------------------------------- index
 
+    private java.util.Set<String> appliedHidden;
+
     /** Customised apps minus the ones the user hid from search. */
     private List<AppInfo> visibleApps() {
         java.util.Set<String> hidden = prefs.hiddenApps();
+        appliedHidden = hidden;
         List<AppInfo> all = com.piko.launcher.core.AppCustomizationStore.get(this).applyAll(rawApps);
         if (com.piko.launcher.util.Compat.isEmpty(hidden)) return all;
         List<AppInfo> result = new ArrayList<>(all.size());
@@ -2275,13 +2571,13 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     public void onIndexReady(List<AppInfo> apps) {
         rawApps = apps;
         currentApps = visibleApps();
-        filterAndShow(searchInput.getText().toString());
+        refreshSearch();
     }
 
     @Override
     public void onContactsReady(List<ContactInfo> contacts) {
         currentContacts = contacts;
-        filterAndShow(searchInput.getText().toString());
+        refreshSearch();
     }
 
     // ------------------------------------------------------------ lifecycle
@@ -2294,8 +2590,10 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
             return;
         }
         widgetHostController.startListening();
-        currentApps = visibleApps();
-        filterAndShow(searchInput.getText().toString());
+        webEngines = null;
+        // App edits bump the layout revision; only the hidden list can change without a rebuild.
+        if (!prefs.hiddenApps().equals(appliedHidden)) currentApps = visibleApps();
+        refreshSearch();
     }
 
     @Override
@@ -2311,6 +2609,10 @@ public final class MainActivity extends Activity implements AppIndexer.Listener,
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        closeDialogs(true);
+        Popup.dismissLast();
+        for (HomeGridLayout g : gridPages) g.stopResize();
+        exitOverview();
         if (pager != null) pager.setCurrentItem(defaultIndex(), false);
         if (searchInput != null) {
             searchInput.setText("");

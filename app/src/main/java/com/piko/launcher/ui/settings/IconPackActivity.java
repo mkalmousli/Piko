@@ -19,7 +19,16 @@ public final class IconPackActivity extends Activity {
         super.onCreate(savedInstanceState);
         Prefs prefs = Prefs.get(this);
         SettingsUi ui = new SettingsUi(this, "Icon pack");
-        List<IconPacks.Pack> packs = IconPacks.get(this).installed();
+        // Finding packs loads a label from every one of them, which is slow the first time.
+        new Thread(() -> {
+            List<IconPacks.Pack> packs = IconPacks.get(this).installed();
+            runOnUiThread(() -> {
+                if (!isFinishing()) show(ui, prefs, packs);
+            });
+        }).start();
+    }
+
+    private void show(SettingsUi ui, Prefs prefs, List<IconPacks.Pack> packs) {
         ui.hint(com.piko.launcher.util.Compat.isEmpty(packs)
                 ? "No icon packs found. Install one from your app store (ADW, Nova and Apex packs work)."
                 : "Applies to the home screen and search results.");

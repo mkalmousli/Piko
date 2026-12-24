@@ -1,6 +1,8 @@
 package com.piko.launcher.ui.home;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.widget.ImageView;
@@ -30,7 +32,8 @@ public final class HomeIconViewFactory {
         label.setVisibility(applyLabelVisibility(context, item) ? View.GONE : View.VISIBLE);
 
         int sizePx = (int) (36 * context.getResources().getDisplayMetrics().density);
-        AppInfo synthetic = new AppInfo(item.packageName, item.activityName, item.label);
+        AppInfo synthetic = new AppInfo(item.packageName, item.activityName, item.label, "",
+                custom != null ? custom.iconPath : null);
         IconCache.get(context).load(synthetic, icon, sizePx);
 
         view.setTag(item);
@@ -70,41 +73,67 @@ public final class HomeIconViewFactory {
     }
 
     public static View createShortcut(Context context, HomeItem item) {
-        if (item.iconPath != null) {
-            android.graphics.Bitmap b = android.graphics.BitmapFactory.decodeFile(item.iconPath);
-            if (b != null) {
-                View view = chipIcon(context, item, iconForKind(item.kind));
-                ImageView icon = view.findViewById(R.id.icon);
-                com.piko.launcher.util.Compat.setBackground(icon, null);
-                icon.setPadding(0, 0, 0, 0);
-                icon.setImageDrawable(com.piko.launcher.util.Compat.bitmapDrawable(context.getResources(), b));
-                return view;
-            }
+        View view = chipIcon(context, item, iconForKind(item.kind));
+        String file = item.iconPath;
+        if (file == null && "intent".equals(item.kind)) {
+            int nl = item.data.indexOf('\n');
+            if (nl > 0) file = new java.io.File(context.getFilesDir(), item.data.substring(0, nl)).getPath();
         }
-        if ("pin".equals(item.kind) || "intent".equals(item.kind)) {
-            android.graphics.drawable.Drawable d = "pin".equals(item.kind) ? pinnedIcon(context, item.data) : fileIcon(context, item.data);
-            if (d != null) {
-                View view = chipIcon(context, item, iconForKind("pin"));
-                ImageView icon = view.findViewById(R.id.icon);
-                com.piko.launcher.util.Compat.setBackground(icon, null);
-                icon.setPadding(0, 0, 0, 0);
-                icon.setImageDrawable(d);
-                return view;
-            }
-        }
-        return chipIcon(context, item, iconForKind(item.kind));
+        boolean pin = "pin".equals(item.kind);
+        if (file != null || pin) loadIcon(context.getApplicationContext(), view.findViewById(R.id.icon), file, pin ? item.data : null);
+        return view;
     }
 
-    private static android.graphics.drawable.Drawable fileIcon(Context context, String data) {
-        int nl = data.indexOf('\n');
-        if (nl <= 0) return null;
-        android.graphics.Bitmap b = android.graphics.BitmapFactory.decodeFile(
-                new java.io.File(context.getFilesDir(), data.substring(0, nl)).getPath());
-        return b == null ? null : com.piko.launcher.util.Compat.bitmapDrawable(context.getResources(), b);
+    /** Decoded shortcut icons; a page rebuild reuses them instead of reading every file again. */
+    private static final com.piko.launcher.util.LruCache<String, Bitmap> icons = new com.piko.launcher.util.LruCache<>(64);
+    private static final java.util.concurrent.ExecutorService loader = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private static final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /** Replaces the kind's chip with the icon file, or else the pinned shortcut's own icon, once decoded. */
+    private static void loadIcon(Context app, ImageView icon, String file, String pinData) {
+        String key = file + "\n" + pinData;
+        Bitmap cached = icons.get(key);
+        if (cached != null) {
+            showIcon(app, icon, cached);
+            // The owning app may have changed a pinned icon since, so that one is still refreshed below.
+            if (pinData == null) return;
+        }
+        int sizePx = Math.max(1, (int) (36 * app.getResources().getDisplayMetrics().density));
+        loader.execute(() -> {
+            Bitmap b = null;
+            try {
+                if (file != null) b = decodeFile(file, sizePx);
+                if (b == null && pinData != null) b = pinnedIcon(app, pinData, sizePx);
+            } catch (Exception | OutOfMemoryError ignored) {
+            }
+            if (b == null) return;
+            icons.put(key, b);
+            Bitmap result = b;
+            main.post(() -> showIcon(app, icon, result));
+        });
+    }
+
+    private static void showIcon(Context app, ImageView icon, Bitmap b) {
+        com.piko.launcher.util.Compat.setBackground(icon, null);
+        icon.setPadding(0, 0, 0, 0);
+        icon.setImageDrawable(com.piko.launcher.util.Compat.bitmapDrawable(app.getResources(), b));
+    }
+
+    /** Reads an icon file at roughly the size it is shown, whatever size it was saved at. */
+    private static Bitmap decodeFile(String path, int sizePx) {
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(path, o);
+        int side = Math.min(o.outWidth, o.outHeight);
+        if (side <= 0) return null;
+        o.inJustDecodeBounds = false;
+        o.inSampleSize = 1;
+        while (side / (o.inSampleSize * 2) >= sizePx) o.inSampleSize *= 2;
+        return BitmapFactory.decodeFile(path, o);
     }
 
     /** The icon another app supplied for a pinned shortcut (data is "package\nid"), or null. */
-    private static android.graphics.drawable.Drawable pinnedIcon(Context context, String data) {
+    private static Bitmap pinnedIcon(Context context, String data, int sizePx) {
         if (android.os.Build.VERSION.SDK_INT < 25) return null;
         try {
             android.content.pm.LauncherApps apps = (android.content.pm.LauncherApps) context.getSystemService(Context.LAUNCHER_APPS_SERVICE);
@@ -117,7 +146,12 @@ public final class HomeIconViewFactory {
                             | android.content.pm.LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST);
             java.util.List<android.content.pm.ShortcutInfo> list = apps.getShortcuts(q, android.os.Process.myUserHandle());
             if (list == null || com.piko.launcher.util.Compat.isEmpty(list)) return null;
-            return apps.getShortcutIconDrawable(list.get(0), context.getResources().getDisplayMetrics().densityDpi);
+            android.graphics.drawable.Drawable d = apps.getShortcutIconDrawable(list.get(0), context.getResources().getDisplayMetrics().densityDpi);
+            if (d == null) return null;
+            Bitmap b = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
+            d.setBounds(0, 0, sizePx, sizePx);
+            d.draw(new android.graphics.Canvas(b));
+            return b;
         } catch (Exception e) {
             return null;
         }

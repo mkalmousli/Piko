@@ -49,11 +49,19 @@ public final class WidgetHostController {
     }
 
     public void deleteAppWidgetId(int appWidgetId) {
-        if (SUPPORTED) host.deleteAppWidgetId(appWidgetId);
+        try {
+            if (SUPPORTED) host.deleteAppWidgetId(appWidgetId);
+        } catch (Exception ignored) {
+            // The widget service is unavailable or already forgot the id.
+        }
     }
 
     public AppWidgetProviderInfo infoFor(int appWidgetId) {
-        return SUPPORTED ? manager.getAppWidgetInfo(appWidgetId) : null;
+        try {
+            return SUPPORTED ? manager.getAppWidgetInfo(appWidgetId) : null;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     public AppWidgetHostView createView(Context context, int appWidgetId, AppWidgetProviderInfo info) {

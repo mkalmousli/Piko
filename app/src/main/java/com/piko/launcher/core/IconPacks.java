@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.Resources;
+import android.content.res.XmlResourceParser;
 import android.graphics.drawable.Drawable;
 
 import org.xmlpull.v1.XmlPullParser;
@@ -63,42 +64,58 @@ public final class IconPacks {
     }
 
     /** The pack's drawable for a component, or null when no pack is selected or it doesn't theme this app. */
-    public synchronized Drawable iconFor(String pkg, String activity) {
+    public Drawable iconFor(String pkg, String activity) {
+        String selected, name;
+        Resources res;
+        synchronized (this) {
+            selected = select();
+            if (selected == null) return null;
+            res = packResources;
+            name = mapping.get(pkg + "/" + activity);
+            if (name == null) name = mapping.get(pkg + "/");
+        }
+        // Decoding happens outside the lock so several icons can load at once.
+        return name == null ? null : drawable(res, name, selected);
+    }
+
+    /** Loads the selected pack if needed; its package name, or null when there is none to use. */
+    private String select() {
         String selected = Prefs.get(context).iconPack();
         if (com.piko.launcher.util.Compat.isEmpty(selected)) return null;
         if (!selected.equals(loadedPack)) load(selected);
-        if (packResources == null) return null;
-        String name = mapping.get(pkg + "/" + activity);
-        if (name == null) name = mapping.get(pkg + "/");
-        if (name == null) return null;
-        int id = packResources.getIdentifier(name, "drawable", selected);
+        return packResources == null ? null : selected;
+    }
+
+    private static Drawable drawable(Resources res, String name, String pack) {
+        int id = res.getIdentifier(name, "drawable", pack);
         if (id == 0) return null;
         try {
-            return com.piko.launcher.util.Compat.drawable(packResources, id);
+            return com.piko.launcher.util.Compat.drawable(res, id);
         } catch (Resources.NotFoundException e) {
             return null;
         }
+    }
+
+    /** The package was installed, updated or removed: if it is the loaded pack, read it again next time. */
+    synchronized void invalidate(String pkg) {
+        if (pkg.equals(loadedPack)) loadedPack = null;
     }
 
     /** Every distinct drawable name the selected pack themes, sorted; empty when no pack is selected. */
     public synchronized List<String> drawableNames() {
-        String selected = Prefs.get(context).iconPack();
-        if (com.piko.launcher.util.Compat.isEmpty(selected)) return new ArrayList<>();
-        if (!selected.equals(loadedPack)) load(selected);
-        List<String> names = new ArrayList<>(new java.util.TreeSet<>(mapping.values()));
-        return names;
+        if (select() == null) return new ArrayList<>();
+        return new ArrayList<>(new java.util.TreeSet<>(mapping.values()));
     }
 
-    public synchronized Drawable drawableByName(String name) {
-        String selected = Prefs.get(context).iconPack();
-        if (com.piko.launcher.util.Compat.isEmpty(selected) || packResources == null) return null;
-        int id = packResources.getIdentifier(name, "drawable", selected);
-        if (id == 0) return null;
-        try {
-            return com.piko.launcher.util.Compat.drawable(packResources, id);
-        } catch (Resources.NotFoundException e) {
-            return null;
+    public Drawable drawableByName(String name) {
+        String selected;
+        Resources res;
+        synchronized (this) {
+            selected = select();
+            if (selected == null) return null;
+            res = packResources;
         }
+        return drawable(res, name, selected);
     }
 
     private void load(String pack) {
@@ -107,21 +124,24 @@ public final class IconPacks {
         mapping = new HashMap<>();
         try {
             packResources = context.getPackageManager().getResourcesForApplication(pack);
-            XmlPullParser xml = null;
             int xmlId = packResources.getIdentifier("appfilter", "xml", pack);
             if (xmlId != 0) {
-                xml = packResources.getXml(xmlId);
+                XmlResourceParser xml = packResources.getXml(xmlId);
+                try {
+                    parse(xml);
+                } finally {
+                    xml.close();
+                }
             } else {
                 try (InputStream in = packResources.getAssets().open("appfilter.xml")) {
-                    xml = XmlPullParserFactory.newInstance().newPullParser();
+                    XmlPullParser xml = XmlPullParserFactory.newInstance().newPullParser();
                     xml.setInput(in, null);
                     parse(xml);
-                    return;
                 }
             }
-            parse(xml);
         } catch (Exception e) {
-            packResources = null;
+            // A syntax error halfway through still leaves the icons read before it usable.
+            if (mapping.isEmpty()) packResources = null;
         }
     }
 

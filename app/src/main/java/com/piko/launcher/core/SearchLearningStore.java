@@ -36,33 +36,42 @@ public final class SearchLearningStore {
         String normalized = normalize(query);
         if (com.piko.launcher.util.Compat.isEmpty(normalized) || itemKey == null) return;
 
-        JSONObject counts = loadCounts(normalized);
+        JSONObject counts = countsFor(query);
+        if (counts == null) counts = new JSONObject();
         int current = counts.optInt(itemKey, 0);
         try {
             counts.put(itemKey, current + 1);
-            trimIfNeeded(counts);
+            trimIfNeeded(counts, itemKey);
             com.piko.launcher.util.Compat.apply(sp.edit().putString(prefKey(normalized), counts.toString()));
         } catch (JSONException ignored) {
         }
     }
 
     public int boostFor(String query, String itemKey) {
-        String normalized = normalize(query);
-        if (com.piko.launcher.util.Compat.isEmpty(normalized) || itemKey == null) return 0;
-        return loadCounts(normalized).optInt(itemKey, 0);
+        JSONObject counts = itemKey == null ? null : countsFor(query);
+        return counts == null ? 0 : counts.optInt(itemKey, 0);
     }
 
-    private JSONObject loadCounts(String normalizedQuery) {
-        String raw = sp.getString(prefKey(normalizedQuery), null);
-        if (raw == null) return new JSONObject();
+    /** Pick counts by item key for one query, or null when nothing was learnt; parse once per search. */
+    JSONObject countsFor(String query) {
+        String normalized = normalize(query);
+        if (com.piko.launcher.util.Compat.isEmpty(normalized)) return null;
+        String raw = sp.getString(prefKey(normalized), null);
+        if (raw == null) {
+            // Up to 1.4.0 keys were lower-cased by device language, which differs for a few letters.
+            String legacy = query.trim().toLowerCase(java.util.Locale.getDefault());
+            if (!legacy.equals(normalized)) raw = sp.getString(prefKey(legacy), null);
+        }
+        if (raw == null) return null;
         try {
             return new JSONObject(raw);
         } catch (JSONException e) {
-            return new JSONObject();
+            return null;
         }
     }
 
-    private void trimIfNeeded(JSONObject counts) {
+    /** Never drops {@code justPicked}: with six stronger entries a new pick could otherwise never be learnt. */
+    private void trimIfNeeded(JSONObject counts, String justPicked) {
         while (counts.length() > MAX_ENTRIES_PER_QUERY) {
             String weakestKey = null;
             int weakestCount = Integer.MAX_VALUE;
@@ -70,7 +79,7 @@ public final class SearchLearningStore {
             while (keys.hasNext()) {
                 String key = keys.next();
                 int count = counts.optInt(key, 0);
-                if (count < weakestCount) {
+                if (count < weakestCount && !key.equals(justPicked)) {
                     weakestCount = count;
                     weakestKey = key;
                 }
@@ -85,6 +94,6 @@ public final class SearchLearningStore {
     }
 
     private String normalize(String query) {
-        return query == null ? "" : query.trim().toLowerCase();
+        return query == null ? "" : SearchEngine.fold(query.trim());
     }
 }

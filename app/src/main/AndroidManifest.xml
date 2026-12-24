@@ -50,6 +50,9 @@
             <action android:name="android.appwidget.action.APPWIDGET_PICK" />
         </intent>
         <intent>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent>
+        <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
         </intent>
@@ -75,7 +78,7 @@
             android:launchMode="singleTask"
             android:stateNotNeeded="true"
             android:screenOrientation="portrait"
-            android:configChanges="orientation|screenSize|keyboard|keyboardHidden|screenLayout|smallestScreenSize|density|uiMode|fontScale"
+            android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation|touchscreen|screenLayout|smallestScreenSize|density|uiMode|fontScale"
             android:windowSoftInputMode="adjustResize|stateVisible"
             android:exported="true">
             <intent-filter>
@@ -138,12 +141,15 @@
 
         <activity
             android:name=".ui.settings.BackgroundActivity"
+            android:screenOrientation="portrait"
             android:exported="false" />
         <activity
             android:name=".ui.settings.IconPackActivity"
+            android:screenOrientation="portrait"
             android:exported="false" />
         <activity
             android:name=".ui.settings.PermissionsActivity"
+            android:screenOrientation="portrait"
             android:exported="false" />
         <activity
             android:name=".ui.settings.SearchSettingsActivity"

@@ -147,6 +147,13 @@ public final class Compat {
         public void start() {
             if (android.os.Build.VERSION.SDK_INT < 12) {
                 if (alpha != null) setAlpha(view, alpha);
+                if (android.os.Build.VERSION.SDK_INT >= 11) {
+                    if (scaleX != null) view.setScaleX(scaleX);
+                    if (scaleY != null) view.setScaleY(scaleY);
+                    if (translationX != null) view.setTranslationX(translationX);
+                    if (translationY != null) view.setTranslationY(translationY);
+                    if (rotationX != null) view.setRotationX(rotationX);
+                }
                 if (end != null) end.run();
                 return;
             }
