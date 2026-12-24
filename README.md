@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>A minimal, fast, search-first Android launcher.</b><br>
-  ~280&nbsp;KB · starts in ~0.3&nbsp;s · runs on Android 1.0 and up · zero dependencies · no ads · no tracking
+  ~210&nbsp;KB · starts in ~0.3&nbsp;s · runs on Android 1.0 and up · zero dependencies · no ads · no tracking
 </p>
 
 <p align="center">
@@ -14,7 +14,7 @@
   <a href="https://github.com/mkalmousli/Piko/actions/workflows/ci.yml"><img alt="Build" src="https://img.shields.io/github/actions/workflow/status/mkalmousli/Piko/ci.yml?branch=main"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/mkalmousli/Piko?color=7C9CFF"></a>
   <img alt="Android 1.0+" src="https://img.shields.io/badge/Android-1.0%2B-3DDC84">
-  <img alt="APK size" src="https://img.shields.io/badge/APK-~280%20KB-7C9CFF">
+  <img alt="APK size" src="https://img.shields.io/badge/APK-~210%20KB-7C9CFF">
   <a href="https://al-mo.de/apps/piko/"><img alt="Website" src="https://img.shields.io/badge/website-al-mo.de%2Fapps%2Fpiko-7C9CFF"></a>
 </p>
 
@@ -36,10 +36,10 @@ reach a clean, configurable icon grid. That's it.
 ## Why Piko
 
 - **Runs on everything.** One APK supports Android 1.0 (API 1) through current releases. Features that need a newer Android (widgets, shortcuts pinned by other apps) switch off on older versions instead of breaking the launcher.
-- **Tiny.** The release APK is about 280 KB, with no libraries inside: no AndroidX, no Material, nothing to update or audit.
+- **Tiny.** The release APK is about 210 KB, with no libraries inside: no AndroidX, no Material, nothing to update or audit.
 - **Fast.** Cold start takes about 0.3 s on a Moto G7 Play, an entry-level 2019 phone, and the app uses about 37 MB of RAM. Search runs against an in-memory index.
 
-Measured on a Moto G7 Play (Android 10) with the release build. Versions before Android 10 are covered by API-level lint rather than real-device testing.
+Speed and memory were measured on a Moto G7 Play (Android 10) with the 1.4.0 release build. Release 1.5.0 was also run on Android 10 and Android 4.1 emulators; other versions are covered by API-level lint rather than device testing.
 
 ## Features
 
@@ -134,7 +134,7 @@ All captured on a **Moto G7 Play** (720×1512).
 2. Open it and allow installs from your browser/file manager if asked.
 3. Press Home and choose **Piko → Always**.
 
-Runs on Android 1.0 (API 1) and newer. Features that need a newer Android (widgets need 4.1, shortcuts pinned by other apps 8.0, shortcut icons 7.1) are simply disabled on older versions. Regularly tested on Android 10; older versions are covered by API-level lint, not real devices. Releases include a SHA-256 checksum.
+Runs on Android 1.0 (API 1) and newer. Features that need a newer Android (widgets need 4.1, shortcuts pinned by other apps 8.0, shortcut icons 7.1) are simply disabled on older versions. Regularly tested on Android 10, with a check on an Android 4.1 emulator; other versions are covered by API-level lint, not real devices. Releases include a SHA-256 checksum.
 
 ## Permissions
 
